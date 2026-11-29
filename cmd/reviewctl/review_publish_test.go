@@ -427,3 +427,90 @@ func TestMockScriptAndPublishPRToGitHubAPI(t *testing.T) {
 		t.Fatalf("unexpected single-shot scripted compare scorecard: %+v", decodedCompare.Scorecard)
 	}
 }
+
+func TestResolveGitHubToken(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("prefers GITHUB_TOKEN over REVIEWCTL_GH_BIN", func(t *testing.T) {
+		t.Setenv("GITHUB_TOKEN", "  ghs_env_token  ")
+		t.Setenv("REVIEWCTL_GH_BIN", "/nonexistent/gh")
+		got, err := resolveGitHubToken(ctx)
+		if err != nil || got != "ghs_env_token" {
+			t.Fatalf("resolveGitHubToken = (%q, %v), want (%q, nil)", got, err, "ghs_env_token")
+		}
+	})
+
+	t.Run("uses explicit REVIEWCTL_GH_BIN script", func(t *testing.T) {
+		dir := t.TempDir()
+		script := filepath.Join(dir, "custom-gh")
+		body := "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"token\" ] && [ \"$GH_PROMPT_DISABLED\" = \"1\" ]; then\n  printf ' gho_custom_bin \\n'\n  exit 0\nfi\nexit 2\n"
+		if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GITHUB_TOKEN", "")
+		t.Setenv("REVIEWCTL_GH_BIN", script)
+		t.Setenv("PATH", "")
+
+		got, err := resolveGitHubToken(ctx)
+		if err != nil || got != "gho_custom_bin" {
+			t.Fatalf("resolveGitHubToken = (%q, %v), want (%q, nil)", got, err, "gho_custom_bin")
+		}
+	})
+
+	t.Run("errors when explicit REVIEWCTL_GH_BIN is missing", func(t *testing.T) {
+		t.Setenv("GITHUB_TOKEN", "")
+		t.Setenv("REVIEWCTL_GH_BIN", filepath.Join(t.TempDir(), "missing-gh"))
+		t.Setenv("PATH", "")
+
+		got, err := resolveGitHubToken(ctx)
+		if err == nil || got != "" {
+			t.Fatalf("resolveGitHubToken = (%q, %v), want error", got, err)
+		}
+	})
+
+	t.Run("errors when explicit REVIEWCTL_GH_BIN fails", func(t *testing.T) {
+		dir := t.TempDir()
+		script := filepath.Join(dir, "failing-gh")
+		if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GITHUB_TOKEN", "")
+		t.Setenv("REVIEWCTL_GH_BIN", script)
+		t.Setenv("PATH", "")
+
+		got, err := resolveGitHubToken(ctx)
+		if err == nil || got != "" {
+			t.Fatalf("resolveGitHubToken = (%q, %v), want error", got, err)
+		}
+	})
+
+	t.Run("falls back to gh on PATH and returns empty when absent or unauthenticated", func(t *testing.T) {
+		dir := t.TempDir()
+		script := filepath.Join(dir, "gh")
+		if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf 'gho_from_path\\n'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GITHUB_TOKEN", "")
+		t.Setenv("REVIEWCTL_GH_BIN", "")
+		t.Setenv("PATH", dir)
+
+		got, err := resolveGitHubToken(ctx)
+		if err != nil || got != "gho_from_path" {
+			t.Fatalf("resolveGitHubToken = (%q, %v), want (%q, nil)", got, err, "gho_from_path")
+		}
+
+		if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		got, err = resolveGitHubToken(ctx)
+		if err != nil || got != "" {
+			t.Fatalf("unauthenticated gh on PATH = (%q, %v), want (\"\", nil)", got, err)
+		}
+
+		t.Setenv("PATH", t.TempDir())
+		got, err = resolveGitHubToken(ctx)
+		if err != nil || got != "" {
+			t.Fatalf("missing gh on PATH = (%q, %v), want (\"\", nil)", got, err)
+		}
+	})
+}
