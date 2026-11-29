@@ -34,8 +34,6 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
-const fallbackGHScript = "/usr/local/google/home/bobzetian/.gemini/config/plugins/github/skills/github/scripts/gh"
-
 type commonFlags struct {
 	repoDir              string
 	commitRef            string
@@ -214,7 +212,7 @@ func runReviewCmd(ctx context.Context, args []string, stdout io.Writer) error {
 		}
 		apiBase := envOr("GITHUB_API_URL", "")
 		if ghToken == "" && apiBase == "" {
-			return errors.New("GitHub token is required for --publish-pr (set GITHUB_TOKEN or authenticate with gh)")
+			return errors.New("GitHub token is required for --publish-pr (set GITHUB_TOKEN, authenticate with gh, or set REVIEWCTL_GH_BIN)")
 		}
 		vcs = github.NewPlugin(github.Config{
 			StaticToken: ghToken,
@@ -970,23 +968,42 @@ func validateOwnerRepo(raw string) (string, error) {
 	return owner + "/" + name, nil
 }
 
+func resolveGHBinary() (string, bool, error) {
+	if explicit := strings.TrimSpace(os.Getenv("REVIEWCTL_GH_BIN")); explicit != "" {
+		resolved, err := exec.LookPath(explicit)
+		if err != nil {
+			return "", true, fmt.Errorf("resolve REVIEWCTL_GH_BIN %q: %w", explicit, err)
+		}
+		return resolved, true, nil
+	}
+	resolved, err := exec.LookPath("gh")
+	if err != nil {
+		return "", false, nil
+	}
+	return resolved, false, nil
+}
+
 func resolveGitHubToken(ctx context.Context) (string, error) {
 	if tok := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); tok != "" {
 		return tok, nil
 	}
-	ghBin, err := exec.LookPath("gh")
+	ghBin, explicit, err := resolveGHBinary()
 	if err != nil {
-		if info, statErr := os.Stat(fallbackGHScript); statErr == nil && !info.IsDir() {
-			ghBin = fallbackGHScript
-		}
+		return "", err
 	}
 	if ghBin == "" {
 		return "", nil
 	}
 	cmd := exec.CommandContext(ctx, ghBin, "auth", "token")
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GH_PROMPT_DISABLED=1")
 	out, err := cmd.Output()
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if explicit {
+			return "", fmt.Errorf("run %s auth token: %w", ghBin, err)
+		}
 		return "", nil
 	}
 	return strings.TrimSpace(string(out)), nil
