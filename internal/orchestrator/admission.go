@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strings"
@@ -11,17 +12,51 @@ import (
 	reviewv1 "github.com/zetxqx/review-agent-infra/gen/go/review/v1"
 )
 
+const (
+	defaultLimiterSweepInterval = 5 * time.Minute
+	defaultLimiterMaxBuckets    = 10000
+)
+
+type limiterBucket struct {
+	hits      []time.Time
+	expiresAt time.Time
+	seq       uint64
+}
+
 type SlidingWindowLimiter struct {
-	mu sync.Mutex
-	// key: rate-limit bucket key (repo or author); value: accepted event timestamps within window
-	hits map[string][]time.Time
+	mu         sync.Mutex
+	maxBuckets int
+	lastSweep  time.Time
+	seq        uint64
+	// key: rate-limit bucket key (repo or author); value: accepted event timestamps and expiry metadata
+	buckets map[string]*limiterBucket
 }
 
 func NewSlidingWindowLimiter() *SlidingWindowLimiter {
-	return &SlidingWindowLimiter{
-		// key: rate-limit bucket key (repo or author); value: accepted event timestamps within window
-		hits: make(map[string][]time.Time),
+	return NewSlidingWindowLimiterWithCap(defaultLimiterMaxBuckets)
+}
+
+func NewSlidingWindowLimiterWithCap(maxBuckets int) *SlidingWindowLimiter {
+	if maxBuckets <= 0 {
+		maxBuckets = defaultLimiterMaxBuckets
 	}
+	return &SlidingWindowLimiter{
+		maxBuckets: maxBuckets,
+		// key: rate-limit bucket key (repo or author); value: accepted event timestamps and expiry metadata
+		buckets: make(map[string]*limiterBucket),
+	}
+}
+
+func (l *SlidingWindowLimiter) Len() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.buckets)
+}
+
+func (l *SlidingWindowLimiter) Prune(now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.sweepExpiredLocked(now)
 }
 
 func (l *SlidingWindowLimiter) Allow(bucket string, now time.Time, window time.Duration, limit int) bool {
@@ -32,20 +67,92 @@ func (l *SlidingWindowLimiter) Allow(bucket string, now time.Time, window time.D
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	prev := l.hits[bucket]
-	kept := prev[:0]
-	for _, ts := range prev {
-		if ts.After(cutoff) {
-			kept = append(kept, ts)
+	sweepInterval := min(window, defaultLimiterSweepInterval)
+	if l.lastSweep.IsZero() || now.Before(l.lastSweep) {
+		l.lastSweep = now
+	} else if now.Sub(l.lastSweep) >= sweepInterval {
+		l.sweepExpiredLocked(now)
+	}
+
+	b := l.buckets[bucket]
+	var kept []time.Time
+	if b != nil {
+		kept = b.hits[:0]
+		for _, ts := range b.hits {
+			if ts.After(cutoff) {
+				kept = append(kept, ts)
+			}
 		}
+		clear(b.hits[len(kept):])
 	}
 	if len(kept) >= limit {
-		l.hits[bucket] = kept
+		b.hits = kept
+		b.expiresAt = latestTime(kept).Add(window)
+		l.seq++
+		b.seq = l.seq
 		return false
 	}
 	kept = append(kept, now)
-	l.hits[bucket] = kept
+	if b == nil {
+		if len(l.buckets) >= l.maxBuckets {
+			l.sweepExpiredLocked(now)
+			l.evictToCapLocked(l.maxBuckets - 1)
+		}
+		b = &limiterBucket{}
+		l.buckets[bucket] = b
+	}
+	b.hits = kept
+	b.expiresAt = latestTime(kept).Add(window)
+	l.seq++
+	b.seq = l.seq
 	return true
+}
+
+func (l *SlidingWindowLimiter) sweepExpiredLocked(now time.Time) {
+	l.lastSweep = now
+	for k, b := range l.buckets {
+		if !b.expiresAt.After(now) {
+			delete(l.buckets, k)
+		}
+	}
+}
+
+func (l *SlidingWindowLimiter) evictToCapLocked(target int) {
+	if target < 0 {
+		target = 0
+	}
+	if len(l.buckets) <= target {
+		return
+	}
+	type bucketAge struct {
+		key       string
+		expiresAt time.Time
+		seq       uint64
+	}
+	items := make([]bucketAge, 0, len(l.buckets))
+	for k, b := range l.buckets {
+		items = append(items, bucketAge{key: k, expiresAt: b.expiresAt, seq: b.seq})
+	}
+	slices.SortFunc(items, func(a, b bucketAge) int {
+		if c := a.expiresAt.Compare(b.expiresAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.seq, b.seq)
+	})
+	excess := len(items) - target
+	for i := range excess {
+		delete(l.buckets, items[i].key)
+	}
+}
+
+func latestTime(times []time.Time) time.Time {
+	var latest time.Time
+	for _, t := range times {
+		if t.After(latest) {
+			latest = t
+		}
+	}
+	return latest
 }
 
 type AdmissionResult struct {
