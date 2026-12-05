@@ -33,38 +33,38 @@ import (
 const maxWebhookBodyBytes = 10 << 20
 
 type controllerFlags struct {
-	listenAddr           string
-	sandboxListenAddr    string
-	controllerSandboxURL string
-	configPath           string
-	workerID             string
+	listenAddr             string
+	sandboxListenAddr      string
+	controllerSandboxURL   string
+	configPath             string
+	workerID               string
 	maxConcurrentRuns      int
 	debounceSeconds        int
 	leaseSeconds           int
 	rateLimitWindowSec     int
 	maxRunsPerRepoWindow   int
 	maxRunsPerAuthorWindow int
-	sandboxRunner        string
-	sandboxNamespace     string
-	runtimeClass         string
-	kubeconfig           string
-	dockerImage          string
-	dockerNetwork        string
-	upstreamKind         string
-	upstreamURL          string
-	upstreamKey          string
-	upstreamModel        string
-	objective            string
-	modelAlias           string
-	githubAppID          int64
-	githubInstallID      int64
-	githubKeyFile        string
-	githubKeyPEM         string
-	githubToken          string
-	githubWebhookSec     string
-	githubAPIURL         string
-	reapIntervalSec      int
-	feedbackPollSec      int
+	sandboxRunner          string
+	sandboxNamespace       string
+	runtimeClass           string
+	kubeconfig             string
+	dockerImage            string
+	dockerNetwork          string
+	upstreamKind           string
+	upstreamURL            string
+	upstreamKey            string
+	upstreamModel          string
+	objective              string
+	modelAlias             string
+	githubAppID            int64
+	githubInstallID        int64
+	githubKeyFile          string
+	githubKeyPEM           string
+	githubToken            string
+	githubWebhookSec       string
+	githubAPIURL           string
+	reapIntervalSec        int
+	feedbackPollSec        int
 }
 
 func main() {
