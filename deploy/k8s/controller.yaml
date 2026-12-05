@@ -39,7 +39,7 @@ spec:
             - "--controller-sandbox-url=http://review-controller-sandbox.review-system.svc.cluster.local:8081"
             - "--upstream-kind=llmd-gateway"
             - "--objective=code-review-batch"
-            - "--max-concurrent-runs=1"
+            - "--max-concurrent-runs=10"
             - "--config=/etc/review/harness.json"
           ports:
             - name: http
