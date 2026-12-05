@@ -38,9 +38,12 @@ type controllerFlags struct {
 	controllerSandboxURL string
 	configPath           string
 	workerID             string
-	maxConcurrentRuns    int
-	debounceSeconds      int
-	leaseSeconds         int
+	maxConcurrentRuns      int
+	debounceSeconds        int
+	leaseSeconds           int
+	rateLimitWindowSec     int
+	maxRunsPerRepoWindow   int
+	maxRunsPerAuthorWindow int
 	sandboxRunner        string
 	sandboxNamespace     string
 	runtimeClass         string
@@ -86,6 +89,18 @@ func parseControllerFlags(args []string) (controllerFlags, error) {
 	if err != nil {
 		return f, err
 	}
+	rateLimitWindowDefault, err := envInt("RATE_LIMIT_WINDOW_SECONDS")
+	if err != nil {
+		return f, err
+	}
+	maxRunsPerRepoDefault, err := envInt("MAX_RUNS_PER_REPO_WINDOW")
+	if err != nil {
+		return f, err
+	}
+	maxRunsPerAuthorDefault, err := envInt("MAX_RUNS_PER_AUTHOR_WINDOW")
+	if err != nil {
+		return f, err
+	}
 	fs.StringVar(&f.listenAddr, "listen-addr", envOrDefault("CONTROLLER_LISTEN_ADDR", ":8080"), "")
 	fs.StringVar(&f.sandboxListenAddr, "sandbox-listen-addr", envOrDefault("CONTROLLER_SANDBOX_LISTEN_ADDR", ":8081"), "")
 	fs.StringVar(&f.controllerSandboxURL, "controller-sandbox-url", envOrDefault("CONTROLLER_SANDBOX_URL", "http://review-controller-sandbox.review-system.svc.cluster.local:8081"), "")
@@ -94,6 +109,9 @@ func parseControllerFlags(args []string) (controllerFlags, error) {
 	fs.IntVar(&f.maxConcurrentRuns, "max-concurrent-runs", 4, "")
 	fs.IntVar(&f.debounceSeconds, "debounce-seconds", 20, "")
 	fs.IntVar(&f.leaseSeconds, "lease-seconds", 90, "")
+	fs.IntVar(&f.rateLimitWindowSec, "rate-limit-window-seconds", rateLimitWindowDefault, "")
+	fs.IntVar(&f.maxRunsPerRepoWindow, "max-runs-per-repo-window", maxRunsPerRepoDefault, "")
+	fs.IntVar(&f.maxRunsPerAuthorWindow, "max-runs-per-author-window", maxRunsPerAuthorDefault, "")
 	fs.StringVar(&f.sandboxRunner, "sandbox-runner", envOrDefault("SANDBOX_RUNNER", "k8s"), "")
 	fs.StringVar(&f.sandboxNamespace, "sandbox-namespace", envOrDefault("SANDBOX_NAMESPACE", "review-sandbox"), "")
 	fs.StringVar(&f.runtimeClass, "runtime-class", envOrDefault("SANDBOX_RUNTIME_CLASS", "gvisor"), "")
@@ -212,13 +230,16 @@ func runController(ctx context.Context, args []string) error {
 	})
 
 	orch := orchestrator.New(orchestrator.Config{
-		WorkerID:             flags.workerID,
-		LeaseTTL:             time.Duration(flags.leaseSeconds) * time.Second,
-		DebounceWindow:       time.Duration(flags.debounceSeconds) * time.Second,
-		MaxConcurrentRuns:    flags.maxConcurrentRuns,
-		ControllerSandboxURL: flags.controllerSandboxURL,
-		ModelAlias:           flags.modelAlias,
-		Harness:              harnessCfg,
+		WorkerID:               flags.workerID,
+		LeaseTTL:               time.Duration(flags.leaseSeconds) * time.Second,
+		DebounceWindow:         time.Duration(flags.debounceSeconds) * time.Second,
+		MaxConcurrentRuns:      flags.maxConcurrentRuns,
+		ControllerSandboxURL:   flags.controllerSandboxURL,
+		ModelAlias:             flags.modelAlias,
+		RateLimitWindow:        time.Duration(flags.rateLimitWindowSec) * time.Second,
+		MaxRunsPerRepoWindow:   flags.maxRunsPerRepoWindow,
+		MaxRunsPerAuthorWindow: flags.maxRunsPerAuthorWindow,
+		Harness:                harnessCfg,
 	}, st, vcs, sbxRunner, proxy, tel)
 
 	poller := orchestrator.NewFeedbackPoller(st, vcs, 30*24*time.Hour)
@@ -396,6 +417,18 @@ func defaultWorkerID() string {
 		return "controller-0"
 	}
 	return fmt.Sprintf("%s-%d", host, os.Getpid())
+}
+
+func envInt(name string) (int, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return 0, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("parse %s: %w", name, err)
+	}
+	return v, nil
 }
 
 func envInt64(name string) (int64, error) {
