@@ -14,7 +14,7 @@ from typing import Any, Self
 import pytest
 from google.protobuf import json_format
 
-from review_harness_kit.entrypoint import run_command
+from review_harness_kit.entrypoint import EMBEDDED_SCHEMA_PATH, render_task_prompt, run_command
 from review_harness_kit.gen.review.v1 import review_pb2
 
 
@@ -321,3 +321,21 @@ def test_review_kit_cli_end_to_end_sse_and_deterministic_profiles(tmp_path: Path
         assert det_report.provenance.status == review_pb2.REPORT_STATUS_OK
         assert det_report.provenance.normalizer == review_pb2.NORMALIZER_PATH_DETERMINISTIC
         assert len(det_report.findings) == 1
+
+
+def test_render_task_prompt_explains_masked_files_exist_in_real_repo(tmp_path: Path) -> None:
+    diff_path = tmp_path / "diff.patch"
+    diff_path.write_text("diff --git a/README.md b/README.md\n", encoding="utf-8")
+    task = review_pb2.AgentTask(
+        src_dir=str(tmp_path / "src"),
+        diff_file=str(diff_path),
+        out_dir=str(tmp_path / "out"),
+        pr_title="Update docs",
+        pr_body="Link AGENTS.md",
+        masked_files=["AGENTS.md", ".codex/*"],
+    )
+    rendered = render_task_prompt(task, "(none)", EMBEDDED_SCHEMA_PATH)
+    assert "{{ masked_files }}" not in rendered
+    assert "AGENTS.md, .codex/*" in rendered
+    assert "exist in the real repository" in rendered
+    assert "do not report them as missing, untracked, or broken links" in rendered
