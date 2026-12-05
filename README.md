@@ -98,6 +98,8 @@ make docker-build docker-build-control-plane
 make k8s-apply
 ```
 
+Optional sliding-window rate-limit controls on `bin/controller`: `--rate-limit-window-seconds` (`RATE_LIMIT_WINDOW_SECONDS`), `--max-runs-per-repo-window` (`MAX_RUNS_PER_REPO_WINDOW`), and `--max-runs-per-author-window` (`MAX_RUNS_PER_AUTHOR_WINDOW`). Leaving them unset or `0` applies defaults (`600` seconds, `30` runs/repo, `10` runs/author); passing a negative value (such as `-1`) disables the corresponding limit.
+
 ## Documentation
 
 * [Architecture Overview](docs/architecture.md): High-level pipeline, 3-artifact consolidation, end-to-end sequence with Protobuf wire formats, and trust zones.
