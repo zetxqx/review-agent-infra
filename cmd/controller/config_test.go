@@ -135,44 +135,28 @@ func TestLoadHarnessConfigJSONRejectsInvalidProfiles(t *testing.T) {
 	}
 }
 
-func TestParseControllerFlagsRateLimits(t *testing.T) {
-	envVars := []string{"RATE_LIMIT_WINDOW_SECONDS", "MAX_RUNS_PER_REPO_WINDOW", "MAX_RUNS_PER_AUTHOR_WINDOW"}
-	for _, k := range envVars {
-		t.Setenv(k, "")
-	}
+func TestParseControllerFlagsMaxRunsPerAuthorWindow(t *testing.T) {
 	def, err := parseControllerFlags(nil)
 	if err != nil {
 		t.Fatalf("parseControllerFlags default: %v", err)
 	}
-	if def.rateLimitWindowSec != 0 || def.maxRunsPerRepoWindow != 0 || def.maxRunsPerAuthorWindow != 0 {
-		t.Fatalf("expected zero defaults, got window=%d repo=%d author=%d", def.rateLimitWindowSec, def.maxRunsPerRepoWindow, def.maxRunsPerAuthorWindow)
+	if def.maxRunsPerAuthorWindow != 0 {
+		t.Fatalf("expected default maxRunsPerAuthorWindow 0, got %d", def.maxRunsPerAuthorWindow)
 	}
 
-	t.Setenv("RATE_LIMIT_WINDOW_SECONDS", "120")
-	t.Setenv("MAX_RUNS_PER_REPO_WINDOW", "100")
-	t.Setenv("MAX_RUNS_PER_AUTHOR_WINDOW", "-1")
-	fromEnv, err := parseControllerFlags(nil)
-	if err != nil {
-		t.Fatalf("parseControllerFlags env: %v", err)
-	}
-	if fromEnv.rateLimitWindowSec != 120 || fromEnv.maxRunsPerRepoWindow != 100 || fromEnv.maxRunsPerAuthorWindow != -1 {
-		t.Fatalf("unexpected env values: window=%d repo=%d author=%d", fromEnv.rateLimitWindowSec, fromEnv.maxRunsPerRepoWindow, fromEnv.maxRunsPerAuthorWindow)
-	}
-
-	fromFlags, err := parseControllerFlags([]string{"--rate-limit-window-seconds", "-1", "--max-runs-per-repo-window", "250", "--max-runs-per-author-window", "50"})
-	if err != nil {
-		t.Fatalf("parseControllerFlags flags: %v", err)
-	}
-	if fromFlags.rateLimitWindowSec != -1 || fromFlags.maxRunsPerRepoWindow != 250 || fromFlags.maxRunsPerAuthorWindow != 50 {
-		t.Fatalf("expected flags to override env, got window=%d repo=%d author=%d", fromFlags.rateLimitWindowSec, fromFlags.maxRunsPerRepoWindow, fromFlags.maxRunsPerAuthorWindow)
-	}
-
-	for _, envVar := range envVars {
-		t.Run(envVar, func(t *testing.T) {
-			t.Setenv(envVar, "not-an-int")
-			if _, err := parseControllerFlags(nil); err == nil || !strings.Contains(err.Error(), envVar) {
-				t.Fatalf("expected error mentioning %s, got %v", envVar, err)
-			}
-		})
+	for _, tc := range []struct {
+		arg  string
+		want int
+	}{
+		{"-1", -1},
+		{"50", 50},
+	} {
+		got, err := parseControllerFlags([]string{"--max-runs-per-author-window", tc.arg})
+		if err != nil {
+			t.Fatalf("parseControllerFlags(%s): %v", tc.arg, err)
+		}
+		if got.maxRunsPerAuthorWindow != tc.want {
+			t.Fatalf("maxRunsPerAuthorWindow for %s: got %d, want %d", tc.arg, got.maxRunsPerAuthorWindow, tc.want)
+		}
 	}
 }

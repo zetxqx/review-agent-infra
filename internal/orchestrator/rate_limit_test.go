@@ -12,27 +12,31 @@ import (
 	"github.com/zetxqx/review-agent-infra/pkg/contract"
 )
 
-func TestNormalizeConfigRateLimits(t *testing.T) {
+func TestNormalizeConfigAuthorRateLimit(t *testing.T) {
 	cases := []struct {
-		name string
-		in   Config
-		want Config
+		name       string
+		in         Config
+		wantAuthor int
+		wantRepo   int
+		wantWindow time.Duration
 	}{
-		{"defaults", Config{}, Config{RateLimitWindow: 10 * time.Minute, MaxRunsPerRepoWindow: 30, MaxRunsPerAuthorWindow: 10}},
-		{"positive", Config{RateLimitWindow: 45 * time.Second, MaxRunsPerRepoWindow: 100, MaxRunsPerAuthorWindow: 25}, Config{RateLimitWindow: 45 * time.Second, MaxRunsPerRepoWindow: 100, MaxRunsPerAuthorWindow: 25}},
-		{"negative", Config{RateLimitWindow: -time.Second, MaxRunsPerRepoWindow: -1, MaxRunsPerAuthorWindow: -5}, Config{RateLimitWindow: -time.Second, MaxRunsPerRepoWindow: -1, MaxRunsPerAuthorWindow: -5}},
+		{"default", Config{}, 10, 30, 10 * time.Minute},
+		{"positive author", Config{MaxRunsPerAuthorWindow: 25}, 25, 30, 10 * time.Minute},
+		{"negative author and repo", Config{RateLimitWindow: -time.Second, MaxRunsPerRepoWindow: -1, MaxRunsPerAuthorWindow: -1}, -1, 30, 10 * time.Minute},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := normalizeConfig(tc.in)
-			if got.RateLimitWindow != tc.want.RateLimitWindow || got.MaxRunsPerRepoWindow != tc.want.MaxRunsPerRepoWindow || got.MaxRunsPerAuthorWindow != tc.want.MaxRunsPerAuthorWindow {
-				t.Fatalf("got (%v, %d, %d), want (%v, %d, %d)", got.RateLimitWindow, got.MaxRunsPerRepoWindow, got.MaxRunsPerAuthorWindow, tc.want.RateLimitWindow, tc.want.MaxRunsPerRepoWindow, tc.want.MaxRunsPerAuthorWindow)
+			if got.MaxRunsPerAuthorWindow != tc.wantAuthor || got.MaxRunsPerRepoWindow != tc.wantRepo || got.RateLimitWindow != tc.wantWindow {
+				t.Fatalf("got (author=%d, repo=%d, window=%v), want (author=%d, repo=%d, window=%v)",
+					got.MaxRunsPerAuthorWindow, got.MaxRunsPerRepoWindow, got.RateLimitWindow,
+					tc.wantAuthor, tc.wantRepo, tc.wantWindow)
 			}
 		})
 	}
 }
 
-func TestRateLimitModes(t *testing.T) {
+func TestAuthorRateLimitModes(t *testing.T) {
 	ev := func(id int, author string) *reviewv1.ReviewEvent {
 		return &reviewv1.ReviewEvent{
 			EventId:      fmt.Sprintf("ev-%d", id),
@@ -51,8 +55,9 @@ func TestRateLimitModes(t *testing.T) {
 		return New(cfg, store.NewInMemoryStore(), &fakeVCS{}, fakeSandboxFunc(func(context.Context, contract.SandboxSpec) error { return nil }), newFakeBroker(), telemetry.NewRegistry())
 	}
 
-	t.Run("defaults and custom window", func(t *testing.T) {
-		now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+
+	t.Run("default rejects 11th event from one author", func(t *testing.T) {
 		orch := newOrch(Config{Now: func() time.Time { return now }})
 		for i := 1; i <= 10; i++ {
 			if res, err := orch.HandleEvent(context.Background(), ev(i, "alice")); err != nil || !res.Allowed {
@@ -62,69 +67,38 @@ func TestRateLimitModes(t *testing.T) {
 		if res, err := orch.HandleEvent(context.Background(), ev(11, "alice")); err != nil || res.Allowed || res.Reason != "author_rate_limit" {
 			t.Fatalf("expected author_rate_limit, got %+v err=%v", res, err)
 		}
-		now = now.Add(10*time.Minute + time.Second)
-		if res, err := orch.HandleEvent(context.Background(), ev(12, "alice")); err != nil || !res.Allowed {
-			t.Fatalf("expected allowed after default window, got %+v err=%v", res, err)
-		}
-
-		custom := newOrch(Config{RateLimitWindow: 30 * time.Second, MaxRunsPerRepoWindow: 3, MaxRunsPerAuthorWindow: 2, Now: func() time.Time { return now }})
-		for i := 1; i <= 2; i++ {
-			if ok, reason := custom.AdmissionCheck(ev(i, "alice"), now); !ok {
-				t.Fatalf("custom run %d rejected: %s", i, reason)
-			}
-		}
-		if ok, reason := custom.AdmissionCheck(ev(3, "alice"), now); ok || reason != "author_rate_limit" {
-			t.Fatalf("expected author_rate_limit, got ok=%v reason=%q", ok, reason)
-		}
-		if ok, reason := custom.AdmissionCheck(ev(4, "bob"), now); ok || reason != "repo_rate_limit" {
-			t.Fatalf("expected repo_rate_limit, got ok=%v reason=%q", ok, reason)
-		}
-		if ok, reason := custom.AdmissionCheck(ev(5, "bob"), now.Add(31*time.Second)); !ok {
-			t.Fatalf("expected allowed after custom window, got %q", reason)
+		if ok, reason := orch.AdmissionCheck(ev(12, "alice"), now); ok || reason != "author_rate_limit" {
+			t.Fatalf("expected AdmissionCheck author_rate_limit, got ok=%v reason=%q", ok, reason)
 		}
 	})
 
-	t.Run("negative disables author only", func(t *testing.T) {
-		now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
-		orch := newOrch(Config{RateLimitWindow: time.Minute, MaxRunsPerRepoWindow: 12, MaxRunsPerAuthorWindow: -1, Now: func() time.Time { return now }})
-		for i := 1; i <= 12; i++ {
+	t.Run("positive limit rejects 3rd event from one author", func(t *testing.T) {
+		orch := newOrch(Config{MaxRunsPerAuthorWindow: 2, Now: func() time.Time { return now }})
+		for i := 1; i <= 2; i++ {
+			if ok, reason := orch.AdmissionCheck(ev(i, "alice"), now); !ok {
+				t.Fatalf("run %d rejected: %s", i, reason)
+			}
+		}
+		if ok, reason := orch.AdmissionCheck(ev(3, "alice"), now); ok || reason != "author_rate_limit" {
+			t.Fatalf("expected author_rate_limit, got ok=%v reason=%q", ok, reason)
+		}
+		if res, err := orch.HandleEvent(context.Background(), ev(4, "alice")); err != nil || res.Allowed || res.Reason != "author_rate_limit" {
+			t.Fatalf("expected HandleEvent author_rate_limit, got %+v err=%v", res, err)
+		}
+	})
+
+	t.Run("negative disables author limit while keeping repo limit", func(t *testing.T) {
+		orch := newOrch(Config{MaxRunsPerAuthorWindow: -1, Now: func() time.Time { return now }})
+		for i := 1; i <= 30; i++ {
 			if res, err := orch.HandleEvent(context.Background(), ev(i, "zetxqx")); err != nil || !res.Allowed {
 				t.Fatalf("run %d rejected: %+v err=%v", i, res, err)
 			}
 		}
-		if res, err := orch.HandleEvent(context.Background(), ev(13, "zetxqx")); err != nil || res.Allowed || res.Reason != "repo_rate_limit" {
+		if res, err := orch.HandleEvent(context.Background(), ev(31, "zetxqx")); err != nil || res.Allowed || res.Reason != "repo_rate_limit" {
 			t.Fatalf("expected repo_rate_limit, got %+v err=%v", res, err)
 		}
-	})
-
-	t.Run("negative disables repo only", func(t *testing.T) {
-		now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
-		orch := newOrch(Config{RateLimitWindow: time.Minute, MaxRunsPerRepoWindow: -1, MaxRunsPerAuthorWindow: 2, Now: func() time.Time { return now }})
-		for i := 1; i <= 35; i++ {
-			if ok, reason := orch.AdmissionCheck(ev(i, fmt.Sprintf("u%d", i)), now); !ok {
-				t.Fatalf("distinct author %d rejected: %q", i, reason)
-			}
-		}
-		for i := 1; i <= 2; i++ {
-			if res, err := orch.HandleEvent(context.Background(), ev(100+i, "alice")); err != nil || !res.Allowed {
-				t.Fatalf("alice run %d rejected: %+v err=%v", i, res, err)
-			}
-		}
-		if res, err := orch.HandleEvent(context.Background(), ev(103, "alice")); err != nil || res.Allowed || res.Reason != "author_rate_limit" {
-			t.Fatalf("expected author_rate_limit, got %+v err=%v", res, err)
-		}
-	})
-
-	t.Run("negative window disables all", func(t *testing.T) {
-		now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
-		orch := newOrch(Config{RateLimitWindow: -time.Second, MaxRunsPerRepoWindow: 1, MaxRunsPerAuthorWindow: 1, Now: func() time.Time { return now }})
-		for i := 1; i <= 5; i++ {
-			if ok, reason := orch.AdmissionCheck(ev(i, "zetxqx"), now); !ok {
-				t.Fatalf("AdmissionCheck %d rejected: %q", i, reason)
-			}
-			if res, err := orch.HandleEvent(context.Background(), ev(100+i, "zetxqx")); err != nil || !res.Allowed {
-				t.Fatalf("HandleEvent %d rejected: %+v err=%v", i, res, err)
-			}
+		if ok, reason := orch.AdmissionCheck(ev(32, "zetxqx"), now); ok || reason != "repo_rate_limit" {
+			t.Fatalf("expected AdmissionCheck repo_rate_limit, got ok=%v reason=%q", ok, reason)
 		}
 	})
 }

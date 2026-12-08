@@ -158,10 +158,10 @@ func normalizeConfig(cfg Config) Config {
 	if cfg.ModelAlias == "" {
 		cfg.ModelAlias = "review-coder"
 	}
-	if cfg.RateLimitWindow == 0 {
+	if cfg.RateLimitWindow <= 0 {
 		cfg.RateLimitWindow = 10 * time.Minute
 	}
-	if cfg.MaxRunsPerRepoWindow == 0 {
+	if cfg.MaxRunsPerRepoWindow <= 0 {
 		cfg.MaxRunsPerRepoWindow = 30
 	}
 	if cfg.MaxRunsPerAuthorWindow == 0 {
