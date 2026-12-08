@@ -33,35 +33,36 @@ import (
 const maxWebhookBodyBytes = 10 << 20
 
 type controllerFlags struct {
-	listenAddr           string
-	sandboxListenAddr    string
-	controllerSandboxURL string
-	configPath           string
-	workerID             string
-	maxConcurrentRuns    int
-	debounceSeconds      int
-	leaseSeconds         int
-	sandboxRunner        string
-	sandboxNamespace     string
-	runtimeClass         string
-	kubeconfig           string
-	dockerImage          string
-	dockerNetwork        string
-	upstreamKind         string
-	upstreamURL          string
-	upstreamKey          string
-	upstreamModel        string
-	objective            string
-	modelAlias           string
-	githubAppID          int64
-	githubInstallID      int64
-	githubKeyFile        string
-	githubKeyPEM         string
-	githubToken          string
-	githubWebhookSec     string
-	githubAPIURL         string
-	reapIntervalSec      int
-	feedbackPollSec      int
+	listenAddr             string
+	sandboxListenAddr      string
+	controllerSandboxURL   string
+	configPath             string
+	workerID               string
+	maxConcurrentRuns      int
+	debounceSeconds        int
+	leaseSeconds           int
+	maxRunsPerAuthorWindow int
+	sandboxRunner          string
+	sandboxNamespace       string
+	runtimeClass           string
+	kubeconfig             string
+	dockerImage            string
+	dockerNetwork          string
+	upstreamKind           string
+	upstreamURL            string
+	upstreamKey            string
+	upstreamModel          string
+	objective              string
+	modelAlias             string
+	githubAppID            int64
+	githubInstallID        int64
+	githubKeyFile          string
+	githubKeyPEM           string
+	githubToken            string
+	githubWebhookSec       string
+	githubAPIURL           string
+	reapIntervalSec        int
+	feedbackPollSec        int
 }
 
 func main() {
@@ -94,6 +95,7 @@ func parseControllerFlags(args []string) (controllerFlags, error) {
 	fs.IntVar(&f.maxConcurrentRuns, "max-concurrent-runs", 4, "")
 	fs.IntVar(&f.debounceSeconds, "debounce-seconds", 20, "")
 	fs.IntVar(&f.leaseSeconds, "lease-seconds", 90, "")
+	fs.IntVar(&f.maxRunsPerAuthorWindow, "max-runs-per-author-window", 0, "")
 	fs.StringVar(&f.sandboxRunner, "sandbox-runner", envOrDefault("SANDBOX_RUNNER", "k8s"), "")
 	fs.StringVar(&f.sandboxNamespace, "sandbox-namespace", envOrDefault("SANDBOX_NAMESPACE", "review-sandbox"), "")
 	fs.StringVar(&f.runtimeClass, "runtime-class", envOrDefault("SANDBOX_RUNTIME_CLASS", "gvisor"), "")
@@ -212,13 +214,14 @@ func runController(ctx context.Context, args []string) error {
 	})
 
 	orch := orchestrator.New(orchestrator.Config{
-		WorkerID:             flags.workerID,
-		LeaseTTL:             time.Duration(flags.leaseSeconds) * time.Second,
-		DebounceWindow:       time.Duration(flags.debounceSeconds) * time.Second,
-		MaxConcurrentRuns:    flags.maxConcurrentRuns,
-		ControllerSandboxURL: flags.controllerSandboxURL,
-		ModelAlias:           flags.modelAlias,
-		Harness:              harnessCfg,
+		WorkerID:               flags.workerID,
+		LeaseTTL:               time.Duration(flags.leaseSeconds) * time.Second,
+		DebounceWindow:         time.Duration(flags.debounceSeconds) * time.Second,
+		MaxConcurrentRuns:      flags.maxConcurrentRuns,
+		ControllerSandboxURL:   flags.controllerSandboxURL,
+		ModelAlias:             flags.modelAlias,
+		MaxRunsPerAuthorWindow: flags.maxRunsPerAuthorWindow,
+		Harness:                harnessCfg,
 	}, st, vcs, sbxRunner, proxy, tel)
 
 	poller := orchestrator.NewFeedbackPoller(st, vcs, 30*24*time.Hour)

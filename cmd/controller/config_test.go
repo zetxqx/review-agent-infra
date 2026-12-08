@@ -134,3 +134,29 @@ func TestLoadHarnessConfigJSONRejectsInvalidProfiles(t *testing.T) {
 		})
 	}
 }
+
+func TestParseControllerFlagsMaxRunsPerAuthorWindow(t *testing.T) {
+	def, err := parseControllerFlags(nil)
+	if err != nil {
+		t.Fatalf("parseControllerFlags default: %v", err)
+	}
+	if def.maxRunsPerAuthorWindow != 0 {
+		t.Fatalf("expected default maxRunsPerAuthorWindow 0, got %d", def.maxRunsPerAuthorWindow)
+	}
+
+	for _, tc := range []struct {
+		arg  string
+		want int
+	}{
+		{"-1", -1},
+		{"50", 50},
+	} {
+		got, err := parseControllerFlags([]string{"--max-runs-per-author-window", tc.arg})
+		if err != nil {
+			t.Fatalf("parseControllerFlags(%s): %v", tc.arg, err)
+		}
+		if got.maxRunsPerAuthorWindow != tc.want {
+			t.Fatalf("maxRunsPerAuthorWindow for %s: got %d, want %d", tc.arg, got.maxRunsPerAuthorWindow, tc.want)
+		}
+	}
+}

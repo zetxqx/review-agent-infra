@@ -164,7 +164,7 @@ func normalizeConfig(cfg Config) Config {
 	if cfg.MaxRunsPerRepoWindow <= 0 {
 		cfg.MaxRunsPerRepoWindow = 30
 	}
-	if cfg.MaxRunsPerAuthorWindow <= 0 {
+	if cfg.MaxRunsPerAuthorWindow == 0 {
 		cfg.MaxRunsPerAuthorWindow = 10
 	}
 	if cfg.Now == nil {

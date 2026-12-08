@@ -70,6 +70,8 @@ make docker-build docker-build-control-plane
 make k8s-apply
 ```
 
+Pass `--max-runs-per-author-window` on `bin/controller` to configure the per-author sliding-window rate limit (unset or `0` means `10` runs per author per 10 minutes; a negative value such as `-1` disables the per-author limit).
+
 ## Documentation
 
 - [Architecture Overview](docs/architecture.md): Pipeline, wire formats, and trust boundaries.
