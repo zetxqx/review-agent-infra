@@ -698,6 +698,10 @@ func (p *Plugin) doBytes(ctx context.Context, repo, method, urlPath, accept stri
 }
 
 func (p *Plugin) doRaw(ctx context.Context, repo, method, urlPath, accept string, reqBody []byte) (*http.Response, error) {
+	return p.doRawWithHeaders(ctx, repo, method, urlPath, accept, reqBody, nil)
+}
+
+func (p *Plugin) doRawWithHeaders(ctx context.Context, repo, method, urlPath, accept string, reqBody []byte, extra http.Header) (*http.Response, error) {
 	tok, err := p.auth.TokenForRepo(ctx, repo)
 	if err != nil {
 		return nil, err
@@ -709,6 +713,11 @@ func (p *Plugin) doRaw(ctx context.Context, repo, method, urlPath, accept string
 	req, err := http.NewRequestWithContext(ctx, method, p.apiBaseURL+urlPath, bodyReader)
 	if err != nil {
 		return nil, err
+	}
+	for k, vals := range extra {
+		for _, v := range vals {
+			req.Header.Add(k, v)
+		}
 	}
 	if accept != "" {
 		req.Header.Set("Accept", accept)
