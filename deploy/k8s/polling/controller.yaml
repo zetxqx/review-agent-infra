@@ -1,0 +1,149 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: review-controller
+  namespace: review-system
+  labels:
+    app: review-controller
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: review-controller
+  template:
+    metadata:
+      labels:
+        app: review-controller
+    spec:
+      serviceAccountName: review-controller
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: controller
+          image: ghcr.io/zetxqx/review-controller:0.1.0
+          args:
+            - "--listen-addr=:8080"
+            - "--sandbox-listen-addr=:8081"
+            - "--sandbox-runner=k8s"
+            - "--sandbox-namespace=review-sandbox"
+            - "--runtime-class=gvisor"
+            - "--controller-sandbox-url=http://review-controller-sandbox.review-system.svc.cluster.local:8081"
+            - "--upstream-kind=llmd-gateway"
+            - "--objective=code-review-batch"
+            - "--max-concurrent-runs=10"
+            - "--config=/etc/review/harness.json"
+            - "--trigger-mode=poll"
+            - "--trigger-poll-seconds=30"
+            - "--trigger-poll-repos=owner/repo"
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: sandbox-api
+              containerPort: 8081
+              protocol: TCP
+          env:
+            - name: ADAPTER_UPSTREAM_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: review-system-config
+                  key: upstream_url
+            - name: ADAPTER_UPSTREAM_MODEL
+              valueFrom:
+                configMapKeyRef:
+                  name: review-system-config
+                  key: upstream_model
+            - name: GITHUB_PRIVATE_KEY_PEM
+              valueFrom:
+                secretKeyRef:
+                  name: review-system-secrets
+                  key: github_private_key_pem
+            - name: GITHUB_APP_ID
+              valueFrom:
+                configMapKeyRef:
+                  name: review-system-config
+                  key: github_app_id
+            - name: GITHUB_INSTALLATION_ID
+              valueFrom:
+                configMapKeyRef:
+                  name: review-system-config
+                  key: github_installation_id
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: harness-config
+              mountPath: /etc/review
+              readOnly: true
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 2Gi
+        - name: harness-config
+          configMap:
+            name: review-harness-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: review-controller
+  namespace: review-system
+  labels:
+    app: review-controller
+spec:
+  selector:
+    app: review-controller
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: review-controller-sandbox
+  namespace: review-system
+  labels:
+    app: review-controller
+spec:
+  type: ClusterIP
+  selector:
+    app: review-controller
+  ports:
+    - name: sandbox-api
+      port: 8081
+      targetPort: sandbox-api
+      protocol: TCP

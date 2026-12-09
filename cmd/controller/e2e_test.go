@@ -191,6 +191,80 @@ func TestK8sManifestsSecurityInvariants(t *testing.T) {
 	}
 }
 
+func TestK8sPollingOverlaySecurityInvariants(t *testing.T) {
+	pollDir := filepath.Join("..", "..", "deploy", "k8s", "polling")
+
+	if _, err := os.Stat(filepath.Join(pollDir, "ingress.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("expected polling overlay to omit ingress.yaml")
+	}
+
+	sysNPRaw, err := os.ReadFile(filepath.Join(pollDir, "networkpolicy-review-system.yaml"))
+	if err != nil {
+		t.Fatalf("read polling networkpolicy-review-system.yaml: %v", err)
+	}
+	var sysNP networkingv1.NetworkPolicy
+	if err := sigsyaml.Unmarshal(sysNPRaw, &sysNP); err != nil {
+		t.Fatalf("decode polling NetworkPolicy: %v", err)
+	}
+	if sysNP.Namespace != "review-system" || sysNP.Spec.PodSelector.MatchLabels["app"] != "review-controller" || len(sysNP.Spec.Ingress) != 2 {
+		t.Fatalf("unexpected polling review-system NetworkPolicy: %+v", sysNP)
+	}
+	for _, rule := range sysNP.Spec.Ingress {
+		for _, peer := range rule.From {
+			if peer.IPBlock != nil {
+				t.Fatalf("polling NetworkPolicy must drop public IPBlock ingress rules, got %+v", peer.IPBlock)
+			}
+		}
+	}
+	if sysNP.Spec.Ingress[0].Ports[0].Port.IntVal != 8080 || sysNP.Spec.Ingress[1].Ports[0].Port.IntVal != 8081 {
+		t.Fatalf("expected prometheus 8080 and sandbox 8081 ingress rules, got %+v", sysNP.Spec.Ingress)
+	}
+
+	ctrlRaw, err := os.ReadFile(filepath.Join(pollDir, "controller.yaml"))
+	if err != nil {
+		t.Fatalf("read polling controller.yaml: %v", err)
+	}
+	ctrlText := string(ctrlRaw)
+	if strings.Contains(ctrlText, "GITHUB_WEBHOOK_SECRET") {
+		t.Fatalf("polling controller.yaml must remove GITHUB_WEBHOOK_SECRET")
+	}
+	docs := strings.Split(ctrlText, "\n---")
+	if len(docs) != 3 {
+		t.Fatalf("expected Deployment + 2 Services in polling controller.yaml, got %d docs", len(docs))
+	}
+	var dep appsv1.Deployment
+	if err := sigsyaml.Unmarshal([]byte(docs[0]), &dep); err != nil {
+		t.Fatalf("decode polling Deployment: %v", err)
+	}
+	var pubSvc corev1.Service
+	if err := sigsyaml.Unmarshal([]byte(docs[1]), &pubSvc); err != nil {
+		t.Fatalf("decode polling public Service: %v", err)
+	}
+	if dep.Spec.Replicas == nil || *dep.Spec.Replicas != 1 || dep.Spec.Strategy.Type != appsv1.RecreateDeploymentStrategyType {
+		t.Fatalf("expected replicas=1 and strategy=Recreate in polling Deployment, got %+v", dep.Spec)
+	}
+	argsJoined := strings.Join(dep.Spec.Template.Spec.Containers[0].Args, " ")
+	for _, wantArg := range []string{"--trigger-mode=poll", "--trigger-poll-seconds=30", "--trigger-poll-repos="} {
+		if !strings.Contains(argsJoined, wantArg) {
+			t.Fatalf("polling Deployment args missing %q: %s", wantArg, argsJoined)
+		}
+	}
+	for k := range pubSvc.Annotations {
+		if strings.HasPrefix(k, "cloud.google.com/") {
+			t.Fatalf("polling Service must remove GKE ingress annotations, got %v", pubSvc.Annotations)
+		}
+	}
+	psc := dep.Spec.Template.Spec.SecurityContext
+	if psc == nil || psc.RunAsNonRoot == nil || !*psc.RunAsNonRoot {
+		t.Fatalf("polling controller.yaml missing RunAsNonRoot")
+	}
+	csc := dep.Spec.Template.Spec.Containers[0].SecurityContext
+	if csc == nil || csc.ReadOnlyRootFilesystem == nil || !*csc.ReadOnlyRootFilesystem ||
+		csc.AllowPrivilegeEscalation == nil || *csc.AllowPrivilegeEscalation {
+		t.Fatalf("polling controller.yaml container securityContext not hardened: %+v", csc)
+	}
+}
+
 type gateableRunner struct {
 	inner        contract.SandboxRunner
 	blockEnabled atomic.Bool
