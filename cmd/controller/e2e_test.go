@@ -8,13 +8,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -823,6 +826,516 @@ func TestFullStackWebhookToGitHubPrimaryShadowDedupSupersedeAndForkGate(t *testi
 	if sandboxInvocations.Load() != invBeforeFork {
 		t.Fatalf("expected 0 sandbox runs for rejected fork PR, got delta=%d", sandboxInvocations.Load()-invBeforeFork)
 	}
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func reserveLoopbackPort(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen ephemeral port: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}
+
+func TestPollModeEndToEndControllerBinary(t *testing.T) {
+	pr20Started := make(chan struct{})
+	pr20Release := make(chan struct{})
+	var pr20StartOnce sync.Once
+	var pr20ReleaseOnce sync.Once
+	defer pr20ReleaseOnce.Do(func() { close(pr20Release) })
+
+	llmdUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		// key: OpenAI request JSON field name; value: decoded JSON value
+		var req map[string]any
+		if err := json.Unmarshal(raw, &req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		promptText := extractPromptMessages(req["messages"])
+		if strings.Contains(promptText, "pkg/slow/block.go") {
+			pr20StartOnce.Do(func() { close(pr20Started) })
+			select {
+			case <-r.Context().Done():
+			case <-pr20Release:
+			}
+			return
+		}
+		stream, _ := req["stream"].(bool)
+		if stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			msg := buildFreeformReviewText(false, false)
+			fmt.Fprintf(w, "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":%q}}]}\n\n", msg)
+			fmt.Fprint(w, "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":600,\"completion_tokens\":95,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return
+		}
+		reportJSON := buildStructuredReportJSON(false, false)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(
+			w,
+			"{\"id\":\"j1\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":%q},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":480,\"completion_tokens\":85,\"prompt_tokens_details\":{\"cached_tokens\":160}}}",
+			reportJSON,
+		)
+	}))
+	defer llmdUpstream.Close()
+
+	storeGoContent := strings.Join([]string{
+		"package cache",
+		"",
+		"import \"sync\"",
+		"",
+		"type Store struct {",
+		"\tmu    sync.RWMutex",
+		"\titems map[string]string",
+		"}",
+		"",
+		"func (s *Store) Get(k string) (string, bool) {",
+		"\ts.mu.RLock()",
+		"\tv, ok := s.items[k]",
+		"\tif !ok {",
+		"\t\treturn \"\", false",
+		"\t}",
+		"\ts.mu.RUnlock()",
+		"\treturn v, ok",
+		"}",
+		"",
+	}, "\n")
+	diffPR10 := strings.Join([]string{
+		"diff --git a/pkg/cache/store.go b/pkg/cache/store.go",
+		"--- a/pkg/cache/store.go",
+		"+++ b/pkg/cache/store.go",
+		"@@ -10,6 +10,9 @@ func (s *Store) Get(k string) (string, bool) {",
+		" \ts.mu.RLock()",
+		" \tv, ok := s.items[k]",
+		"+\tif !ok {",
+		"+\t\treturn \"\", false",
+		"+\t}",
+		" \ts.mu.RUnlock()",
+		" \treturn v, ok",
+		" }",
+	}, "\n") + "\n"
+	tarPR10 := buildMemoryTarGZ(t,
+		// key: archive file path; value: UTF-8 file content
+		map[string]string{
+			"repo/pkg/cache/store.go": storeGoContent,
+		},
+	)
+
+	diffPR20 := strings.Join([]string{
+		"diff --git a/pkg/slow/block.go b/pkg/slow/block.go",
+		"new file mode 100644",
+		"--- /dev/null",
+		"+++ b/pkg/slow/block.go",
+		"@@ -0,0 +1,2 @@",
+		"+package slow",
+		"+func Block() {}",
+	}, "\n") + "\n"
+	tarPR20 := buildMemoryTarGZ(t,
+		// key: archive file path; value: UTF-8 file content
+		map[string]string{
+			"repo/pkg/slow/block.go": "package slow\nfunc Block() {}\n",
+		},
+	)
+
+	baseTS := time.Now().UTC().Truncate(time.Second)
+
+	type ghUserStub struct {
+		Login string `json:"login"`
+		Type  string `json:"type"`
+	}
+	type ghRepoStub struct {
+		FullName string `json:"full_name"`
+		Fork     bool   `json:"fork"`
+	}
+	type ghRefStub struct {
+		SHA  string     `json:"sha"`
+		Repo ghRepoStub `json:"repo"`
+	}
+	type ghPRItem struct {
+		Number            int        `json:"number"`
+		State             string     `json:"state"`
+		Draft             bool       `json:"draft"`
+		Title             string     `json:"title"`
+		Body              string     `json:"body"`
+		AuthorAssociation string     `json:"author_association"`
+		User              ghUserStub `json:"user"`
+		Base              ghRefStub  `json:"base"`
+		Head              ghRefStub  `json:"head"`
+		CreatedAt         time.Time  `json:"created_at"`
+		UpdatedAt         time.Time  `json:"updated_at"`
+	}
+	type ghCommentItem struct {
+		ID                int64      `json:"id"`
+		HTMLURL           string     `json:"html_url"`
+		Body              string     `json:"body"`
+		AuthorAssociation string     `json:"author_association"`
+		User              ghUserStub `json:"user"`
+		CreatedAt         time.Time  `json:"created_at"`
+		UpdatedAt         time.Time  `json:"updated_at"`
+	}
+	type ghPostedReview struct {
+		ID       int64  `json:"id"`
+		PR       int    `json:"-"`
+		CommitID string `json:"commit_id"`
+		Body     string `json:"body"`
+		Event    string `json:"event"`
+	}
+
+	var ghMu sync.Mutex
+	baselineDone := make(chan struct{})
+	var baselineOnce sync.Once
+	var prs []ghPRItem
+	var comments []ghCommentItem
+	var postedReviews []ghPostedReview
+	var nextRevID int64 = 100
+
+	makePR := func(num int, state, headSHA string, updated time.Time) ghPRItem {
+		return ghPRItem{
+			Number:            num,
+			State:             state,
+			Draft:             false,
+			Title:             fmt.Sprintf("PR %d", num),
+			Body:              "Poll test PR",
+			AuthorAssociation: "MEMBER",
+			User:              ghUserStub{Login: "alice", Type: "User"},
+			Base:              ghRefStub{SHA: "base0", Repo: ghRepoStub{FullName: "llm-d/router", Fork: false}},
+			Head:              ghRefStub{SHA: headSHA, Repo: ghRepoStub{FullName: "llm-d/router", Fork: false}},
+			CreatedAt:         updated,
+			UpdatedAt:         updated,
+		}
+	}
+
+	mockGitHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ghMu.Lock()
+		defer ghMu.Unlock()
+
+		w.Header().Set("X-RateLimit-Remaining", "4999")
+		w.Header().Set("Date", baseTS.Add(15*time.Second).Format(http.TimeFormat))
+
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/llm-d/router/pulls":
+			if r.URL.Query().Get("state") == "open" {
+				w.Header().Set("Date", baseTS.Format(http.TimeFormat))
+				_ = json.NewEncoder(w).Encode([]ghPRItem{})
+				baselineOnce.Do(func() { close(baselineDone) })
+				return
+			}
+			_ = json.NewEncoder(w).Encode(prs)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/llm-d/router/issues/comments":
+			_ = json.NewEncoder(w).Encode(comments)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/llm-d/router/pulls/10":
+			_ = json.NewEncoder(w).Encode(makePR(10, "open", "commit10", baseTS.Add(time.Second)))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/llm-d/router/pulls/20":
+			_ = json.NewEncoder(w).Encode(makePR(20, "open", "commit20", baseTS.Add(2*time.Second)))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/llm-d/router/compare/base0...commit10":
+			_, _ = io.WriteString(w, diffPR10)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/llm-d/router/compare/base0...commit20":
+			_, _ = io.WriteString(w, diffPR20)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/llm-d/router/tarball/commit10":
+			_, _ = w.Write(tarPR10)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/llm-d/router/tarball/commit20":
+			_, _ = w.Write(tarPR20)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/llm-d/router/git/trees/base0":
+			_, _ = io.WriteString(w, `{"tree":[]}`)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/check-runs"):
+			_, _ = io.WriteString(w, `{"check_runs":[]}`)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/llm-d/router/pulls/") && strings.HasSuffix(r.URL.Path, "/reviews"):
+			prNum := 10
+			if strings.Contains(r.URL.Path, "/pulls/20/") {
+				prNum = 20
+			}
+			var out []ghPostedReview
+			for _, rv := range postedReviews {
+				if rv.PR == prNum {
+					out = append(out, rv)
+				}
+			}
+			_ = json.NewEncoder(w).Encode(out)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/llm-d/router/pulls/") && strings.HasSuffix(r.URL.Path, "/comments"):
+			_, _ = io.WriteString(w, `[]`)
+		case r.Method == http.MethodPost && (r.URL.Path == "/repos/llm-d/router/pulls/10/reviews" || r.URL.Path == "/repos/llm-d/router/pulls/20/reviews"):
+			prNum := 10
+			if strings.Contains(r.URL.Path, "/pulls/20/") {
+				prNum = 20
+			}
+			var body struct {
+				CommitID string `json:"commit_id"`
+				Body     string `json:"body"`
+				Event    string `json:"event"`
+			}
+			if decErr := json.NewDecoder(r.Body).Decode(&body); decErr != nil {
+				http.Error(w, decErr.Error(), http.StatusBadRequest)
+				return
+			}
+			nextRevID++
+			rv := ghPostedReview{ID: nextRevID, PR: prNum, CommitID: body.CommitID, Body: body.Body, Event: body.Event}
+			postedReviews = append(postedReviews, rv)
+			_ = json.NewEncoder(w).Encode(rv)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockGitHub.Close()
+
+	harnessCfgPath := writeHarnessConfig(t, `{"Default":"mock-llm"}`)
+	binPath := filepath.Join(t.TempDir(), "controller")
+	buildCmd := exec.Command("go", "build", "-o", binPath, ".")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build controller binary: %v\n%s", err, string(out))
+	}
+
+	publicAddr := reserveLoopbackPort(t)
+	sandboxAddr := reserveLoopbackPort(t)
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proc := exec.Command(
+		binPath,
+		"--listen-addr="+publicAddr,
+		"--sandbox-listen-addr="+sandboxAddr,
+		"--controller-sandbox-url=http://"+sandboxAddr,
+		"--sandbox-runner=local",
+		"--upstream-kind=vllm-direct",
+		"--upstream-url="+llmdUpstream.URL,
+		"--config="+harnessCfgPath,
+		"--debounce-seconds=0",
+		"--max-concurrent-runs=4",
+		"--github-token=ghs_poll_e2e",
+		"--github-api-url="+mockGitHub.URL,
+		"--trigger-mode=poll",
+		"--trigger-poll-seconds=10",
+		"--trigger-poll-repos=llm-d/router",
+	)
+	proc.Dir = repoRoot
+	proc.Env = stripEnvVars(
+		os.Environ(),
+		"GITHUB_WEBHOOK_SECRET",
+		"GITHUB_APP_ID",
+		"GITHUB_INSTALLATION_ID",
+		"GITHUB_PRIVATE_KEY_FILE",
+		"GITHUB_PRIVATE_KEY_PEM",
+		"TRIGGER_MODE",
+		"TRIGGER_POLL_SECONDS",
+		"TRIGGER_POLL_REPOS",
+	)
+	var logBuf lockedBuffer
+	proc.Stdout = &logBuf
+	proc.Stderr = &logBuf
+	if err := proc.Start(); err != nil {
+		t.Fatalf("start controller: %v", err)
+	}
+	procDone := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = proc.Wait()
+		close(procDone)
+	}()
+	defer func() {
+		if proc.Process != nil {
+			_ = proc.Process.Kill()
+		}
+		<-procDone
+	}()
+
+	select {
+	case <-baselineDone:
+	case <-procDone:
+		t.Fatalf("controller exited early during startup: %v\n%s", waitErr, logBuf.String())
+	case <-time.After(15 * time.Second):
+		t.Fatalf("timed out waiting for baseline poll\n%s", logBuf.String())
+	}
+
+	baseURL := "http://" + publicAddr
+	healthDeadline := time.Now().Add(5 * time.Second)
+	for {
+		select {
+		case <-procDone:
+			t.Fatalf("controller exited before /healthz became ready: %v\n%s", waitErr, logBuf.String())
+		default:
+		}
+		healthResp, hErr := http.Get(baseURL + "/healthz")
+		if hErr == nil {
+			_ = healthResp.Body.Close()
+			if healthResp.StatusCode == http.StatusOK {
+				break
+			}
+			if time.Now().After(healthDeadline) {
+				t.Fatalf("GET /healthz returned status %d, want 200", healthResp.StatusCode)
+			}
+		} else if time.Now().After(healthDeadline) {
+			t.Fatalf("GET /healthz failed: %v", hErr)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	whResp, err := http.Post(baseURL+"/webhook/github", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatalf("POST /webhook/github failed: %v", err)
+	}
+	_ = whResp.Body.Close()
+	if whResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on POST /webhook/github in poll mode, got %d", whResp.StatusCode)
+	}
+
+	ghMu.Lock()
+	prs = []ghPRItem{makePR(10, "open", "commit10", baseTS.Add(2*time.Second))}
+	ghMu.Unlock()
+
+	deadline := time.Now().Add(25 * time.Second)
+	for {
+		ghMu.Lock()
+		count := len(postedReviews)
+		ghMu.Unlock()
+		if count >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for PR 10 auto review\n%s", logBuf.String())
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	ghMu.Lock()
+	comments = []ghCommentItem{
+		{
+			ID:                9001,
+			HTMLURL:           "https://github.com/llm-d/router/pull/10#issuecomment-9001",
+			Body:              "/review mock-llm",
+			AuthorAssociation: "MEMBER",
+			User:              ghUserStub{Login: "alice", Type: "User"},
+			CreatedAt:         baseTS.Add(5 * time.Second),
+			UpdatedAt:         baseTS.Add(5 * time.Second),
+		},
+	}
+	prs = []ghPRItem{
+		makePR(20, "open", "commit20", baseTS.Add(6*time.Second)),
+		makePR(10, "open", "commit10", baseTS.Add(2*time.Second)),
+	}
+	ghMu.Unlock()
+
+	select {
+	case <-pr20Started:
+	case <-time.After(25 * time.Second):
+		t.Fatalf("timed out waiting for PR 20 sandbox to start\n%s", logBuf.String())
+	}
+
+	deadline = time.Now().Add(20 * time.Second)
+	for {
+		ghMu.Lock()
+		pr10Count := 0
+		for _, rv := range postedReviews {
+			if rv.PR == 10 {
+				pr10Count++
+			}
+		}
+		ghMu.Unlock()
+		if pr10Count >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for forced /review rerun on PR 10\n%s", logBuf.String())
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	ghMu.Lock()
+	prs = []ghPRItem{
+		makePR(20, "closed", "commit20", baseTS.Add(12*time.Second)),
+		makePR(10, "open", "commit10", baseTS.Add(2*time.Second)),
+	}
+	ghMu.Unlock()
+
+	deadline = time.Now().Add(25 * time.Second)
+	var metricsText string
+	for {
+		mResp, mErr := http.Get(baseURL + "/metrics")
+		if mErr == nil {
+			mRaw, _ := io.ReadAll(mResp.Body)
+			_ = mResp.Body.Close()
+			metricsText = string(mRaw)
+			if strings.Contains(metricsText, `review_runs_total{repo="llm-d/router",harness="mock-llm",status="superseded"} 1`) {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for closed PR 20 run to cancel\nmetrics:\n%s\nlogs:\n%s", metricsText, logBuf.String())
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	pr20ReleaseOnce.Do(func() { close(pr20Release) })
+
+	ghMu.Lock()
+	for _, rv := range postedReviews {
+		if rv.PR == 20 {
+			ghMu.Unlock()
+			t.Fatalf("closed PR 20 must not publish a review: %+v", rv)
+		}
+	}
+	ghMu.Unlock()
+
+	if !strings.Contains(metricsText, `review_poll_last_success_timestamp_seconds{repo="llm-d/router"}`) ||
+		!strings.Contains(metricsText, `review_runs_total{repo="llm-d/router",harness="mock-llm",status="done"} 2`) {
+		t.Fatalf("unexpected poll metrics:\n%s", metricsText)
+	}
+
+	if err := proc.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("send SIGTERM: %v", err)
+	}
+	select {
+	case <-procDone:
+		if waitErr != nil {
+			t.Fatalf("expected clean exit on SIGTERM, got %v\n%s", waitErr, logBuf.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for SIGTERM shutdown\n%s", logBuf.String())
+	}
+}
+
+func stripEnvVars(environ []string, keys ...string) []string {
+	// key: environment variable name to exclude; value: true
+	drop := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		drop[k] = true
+	}
+	out := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		name, _, ok := strings.Cut(entry, "=")
+		if ok && drop[name] {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 func fakeCountingRunner(inner contract.SandboxRunner, counter *atomic.Int32) contract.SandboxRunner {
