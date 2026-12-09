@@ -3,16 +3,20 @@ GO ?= go
 UV ?= $(shell command -v uv 2>/dev/null || echo $(HOME)/.local/bin/uv)
 DOCKER ?= docker
 
+-include deploy/k8s/env.mk
+
 export GO111MODULE := on
 
 BIN_DIR := bin
 SANDBOX_IMAGE ?= review-agent-infra/poc-sandbox:local
-CONTROLLER_IMAGE ?= ghcr.io/zetxqx/review-controller:0.1.0
+CONTROLLER_REPO ?= review-agent-infra/review-controller
+CONTROLLER_IMAGE ?= $(CONTROLLER_REPO):$(shell git rev-parse --short=7 HEAD)
+K8S_MANIFESTS := namespaces rbac networkpolicy networkpolicy-review-system controller ingress
 SMOKE_REPO ?= .
 SMOKE_SCRIPT ?= testdata/smoke/findings.json
 HARNESS ?= mock-llm
 
-.PHONY: all build proto schema test test-go test-py docker-build docker-build-control-plane k8s-apply smoke smoke-pr clean
+.PHONY: all build proto schema test test-go test-py docker-build docker-build-control-plane docker-push-control-plane k8s-env-check k8s-render k8s-diff k8s-apply smoke smoke-pr clean
 
 all: build
 
@@ -43,13 +47,21 @@ docker-build:
 docker-build-control-plane:
 	$(DOCKER) build -f deploy/docker/Dockerfile.controller -t $(CONTROLLER_IMAGE) .
 
-k8s-apply:
-	kubectl apply -f deploy/k8s/namespaces.yaml
-	kubectl apply -f deploy/k8s/rbac.yaml
-	kubectl apply -f deploy/k8s/networkpolicy.yaml
-	kubectl apply -f deploy/k8s/networkpolicy-review-system.yaml
-	kubectl apply -f deploy/k8s/controller.yaml
-	kubectl apply -f deploy/k8s/ingress.yaml
+docker-push-control-plane: docker-build-control-plane
+	$(DOCKER) push $(CONTROLLER_IMAGE)
+
+k8s-env-check:
+	@test -n "$(DEPLOY_CONTROLLER_IMAGE)" || { echo "DEPLOY_CONTROLLER_IMAGE is not set; copy deploy/k8s/env.mk.example to deploy/k8s/env.mk" >&2; exit 2; }
+	@test -n "$(WEBHOOK_HOST)" || { echo "WEBHOOK_HOST is not set; copy deploy/k8s/env.mk.example to deploy/k8s/env.mk" >&2; exit 2; }
+
+k8s-render: k8s-env-check
+	@for f in $(K8S_MANIFESTS); do echo "---"; sed -e 's|$${CONTROLLER_IMAGE}|$(DEPLOY_CONTROLLER_IMAGE)|g' -e 's|$${WEBHOOK_HOST}|$(WEBHOOK_HOST)|g' deploy/k8s/$$f.yaml; done
+
+k8s-diff: k8s-env-check
+	@$(MAKE) -s --no-print-directory k8s-render | kubectl diff -f -
+
+k8s-apply: k8s-env-check
+	@$(MAKE) -s --no-print-directory k8s-render | kubectl apply -f -
 
 smoke: build
 	./$(BIN_DIR)/reviewctl compare --repo $(SMOKE_REPO) --commit HEAD --harnesses single-shot,mock-llm --mock-upstream

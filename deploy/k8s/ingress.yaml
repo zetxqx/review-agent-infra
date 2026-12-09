@@ -18,7 +18,7 @@ metadata:
   namespace: review-system
 spec:
   domains:
-    - review-webhook.example.com
+    - ${WEBHOOK_HOST}
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -31,7 +31,7 @@ metadata:
     networking.gke.io/managed-certificates: review-webhook-cert
 spec:
   rules:
-    - host: review-webhook.example.com
+    - host: ${WEBHOOK_HOST}
       http:
         paths:
           - path: /webhook/github
