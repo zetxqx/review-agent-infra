@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -90,11 +91,19 @@ func (p *TriggerPoller) pollRepo(ctx context.Context, repo string) (contract.Pol
 		return p.runBaseline(ctx, repo, st)
 	}
 
+	commentsList, err := p.poller.ListIssueCommentsSince(ctx, repo, st.commentSince, st.commentETag)
+	p.recordRequestTelemetry(repo, "comments", commentsList.Meta, err)
+	if err != nil {
+		return commentsList.Meta, err
+	}
+
 	prList, err := p.poller.ListPullRequestsUpdatedSince(ctx, repo, st.prWatermark, st.prETag)
 	p.recordRequestTelemetry(repo, "pulls", prList.Meta, err)
 	if err != nil {
-		return prList.Meta, err
+		return mergePollMeta(commentsList.Meta, prList.Meta), err
 	}
+
+	meta := mergePollMeta(commentsList.Meta, prList.Meta)
 
 	if !prList.Meta.NotModified {
 		if prList.Meta.Truncated {
@@ -103,15 +112,19 @@ func (p *TriggerPoller) pollRepo(ctx context.Context, repo string) (contract.Pol
 		}
 		if err := p.applyPRTransitions(ctx, repo, st, prList.Items); err != nil {
 			st.prETag = ""
-			return prList.Meta, err
+			return meta, err
 		}
 		st.prETag = prList.Meta.ETag
 	} else if prList.Meta.ETag != "" {
 		st.prETag = prList.Meta.ETag
 	}
 
+	if err := p.processComments(ctx, repo, st, commentsList); err != nil {
+		return meta, err
+	}
+
 	p.tel.SetPollLastSuccess(repo, p.now())
-	return prList.Meta, nil
+	return meta, nil
 }
 
 func (p *TriggerPoller) runBaseline(ctx context.Context, repo string, st *repoPollState) (contract.PollMeta, error) {
@@ -230,6 +243,195 @@ func (p *TriggerPoller) applyPRTransitions(ctx context.Context, repo string, st 
 
 	st.prWatermark = newestUpdated
 	return nil
+}
+
+func (p *TriggerPoller) processComments(ctx context.Context, repo string, st *repoPollState, list contract.IssueCommentList) error {
+	if !list.Meta.NotModified && list.Meta.Truncated {
+		p.tel.IncPollTruncated(repo)
+		slog.Warn("issue comment poll truncated at page cap", "repo", repo, "since", st.commentSince)
+	}
+
+	if !list.Meta.NotModified && len(list.Items) > 0 {
+		ordered := slices.Clone(list.Items)
+		slices.SortStableFunc(ordered, func(a, b contract.PolledComment) int {
+			if !a.UpdatedAt.Equal(b.UpdatedAt) {
+				if a.UpdatedAt.Before(b.UpdatedAt) {
+					return -1
+				}
+				return 1
+			}
+			if a.ID < b.ID {
+				return -1
+			}
+			if a.ID > b.ID {
+				return 1
+			}
+			return 0
+		})
+
+		newSince := st.commentSince
+		for _, c := range ordered {
+			if c.CreatedAt.Before(st.commentCreatedCutoff) {
+				if c.UpdatedAt.After(newSince) {
+					newSince = c.UpdatedAt
+				}
+				continue
+			}
+			if _, seen := st.seenComments[c.ID]; seen {
+				if c.UpdatedAt.After(newSince) {
+					newSince = c.UpdatedAt
+				}
+				continue
+			}
+			if c.IsBotAuthor || c.PRNumber <= 0 || !c.IsReviewCommand {
+				st.seenComments[c.ID] = c.CreatedAt
+				if c.UpdatedAt.After(newSince) {
+					newSince = c.UpdatedAt
+				}
+				continue
+			}
+
+			livePR, err := p.poller.GetPullRequest(ctx, repo, c.PRNumber)
+			p.recordRequestTelemetry(repo, "pull", contract.PollMeta{Remaining: -1}, err)
+			if err != nil {
+				if isNotFoundOrGoneError(err) {
+					slog.Warn("skipping /review comment on missing pull request", "repo", repo, "pr", c.PRNumber, "comment_id", c.ID, "error", err)
+					st.seenComments[c.ID] = c.CreatedAt
+					if c.UpdatedAt.After(newSince) {
+						newSince = c.UpdatedAt
+					}
+					continue
+				}
+				if newSince.After(st.commentSince) {
+					st.commentSince = newSince
+				}
+				st.commentETag = ""
+				return err
+			}
+			if livePR == nil {
+				if newSince.After(st.commentSince) {
+					st.commentSince = newSince
+				}
+				st.commentETag = ""
+				return errors.New("GetPullRequest returned nil without error")
+			}
+
+			ev := buildManualReviewEvent(repo, c, *livePR)
+			res, err := p.orch.HandleEvent(ctx, ev)
+			if err != nil {
+				if newSince.After(st.commentSince) {
+					st.commentSince = newSince
+				}
+				st.commentETag = ""
+				return err
+			}
+			p.tel.IncPollEvent(repo, "manual_command")
+			st.seenComments[c.ID] = c.CreatedAt
+			if c.UpdatedAt.After(newSince) {
+				newSince = c.UpdatedAt
+			}
+			if res.Allowed && !strings.EqualFold(livePR.State, "closed") {
+				st.openPRs[c.PRNumber] = *livePR
+			}
+		}
+
+		if newSince.After(st.commentSince) {
+			st.commentSince = newSince
+			st.commentETag = ""
+		} else if list.Meta.ETag != "" {
+			st.commentETag = list.Meta.ETag
+		}
+	} else if list.Meta.ETag != "" {
+		st.commentETag = list.Meta.ETag
+	}
+
+	if !list.Meta.Truncated {
+		serverDate := list.Meta.ServerDate
+		if serverDate.IsZero() {
+			serverDate = p.now().UTC()
+		}
+		cutoffCandidate := serverDate.Add(-60 * time.Second)
+		if cutoffCandidate.After(st.commentCreatedCutoff) {
+			st.commentCreatedCutoff = cutoffCandidate
+		}
+		for id, createdAt := range st.seenComments {
+			if createdAt.Before(st.commentCreatedCutoff) {
+				delete(st.seenComments, id)
+			}
+		}
+	}
+	return nil
+}
+
+func buildManualReviewEvent(repo string, c contract.PolledComment, pr contract.PolledPR) *reviewv1.ReviewEvent {
+	ev := &reviewv1.ReviewEvent{
+		EventId:       "",
+		EventKind:     reviewv1.EventKind_EVENT_KIND_REVIEW,
+		Source:        reviewv1.TriggerSource_TRIGGER_SOURCE_GITHUB,
+		Repo:          repo,
+		PrNumber:      int32(c.PRNumber),
+		BaseSha:       pr.BaseSHA,
+		HeadSha:       pr.HeadSHA,
+		IsDraft:       pr.Draft,
+		IsBotAuthor:   pr.IsBotAuthor,
+		IsFork:        pr.IsFork,
+		Author:        pr.Author,
+		TriggeredBy:   c.Author,
+		IsMaintainer:  c.IsMaintainer,
+		TriggerType:   reviewv1.TriggerType_TRIGGER_TYPE_MANUAL_COMMAND,
+		ForceRerunSeq: c.ID,
+		PrTitle:       pr.Title,
+		PrBody:        pr.Body,
+	}
+	if c.RequestedHarness != "" {
+		h := c.RequestedHarness
+		ev.RequestedHarness = &h
+	}
+	return ev
+}
+
+func mergePollMeta(prev, cur contract.PollMeta) contract.PollMeta {
+	out := prev
+	if cur.Remaining >= 0 {
+		out.Remaining = cur.Remaining
+	}
+	if !cur.ResetAt.IsZero() {
+		out.ResetAt = cur.ResetAt
+	}
+	if !cur.ServerDate.IsZero() {
+		out.ServerDate = cur.ServerDate
+	}
+	return out
+}
+
+func httpStatusCode(err error) (int, bool) {
+	if err == nil {
+		return 0, false
+	}
+	var rlErr *contract.RateLimitError
+	if errors.As(err, &rlErr) {
+		return 0, false
+	}
+	var statusErr interface{ HTTPStatus() int }
+	if errors.As(err, &statusErr) {
+		return statusErr.HTTPStatus(), true
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, ": status 403:"):
+		return http.StatusForbidden, true
+	case strings.Contains(msg, ": status 404:"):
+		return http.StatusNotFound, true
+	case strings.Contains(msg, ": status 410:"):
+		return http.StatusGone, true
+	default:
+		return 0, false
+	}
+}
+
+func isNotFoundOrGoneError(err error) bool {
+	code, ok := httpStatusCode(err)
+	return ok && (code == http.StatusNotFound || code == http.StatusGone)
 }
 
 func buildAutoReviewEvent(repo string, pr contract.PolledPR) *reviewv1.ReviewEvent {
