@@ -354,3 +354,115 @@ func TestGetPullRequestAndWebhookNormalizationParity(t *testing.T) {
 		})
 	}
 }
+
+func TestListPullRequestsUpdatedSinceETagPaginationAndTruncation(t *testing.T) {
+	ctx := context.Background()
+	since := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+
+	makePR := func(num int, state string, updated time.Time) ghPullRequest {
+		return ghPullRequest{
+			Number:    num,
+			State:     state,
+			User:      ghUser{Login: "alice", Type: "User"},
+			Base:      ghRef{SHA: "b0"},
+			Head:      ghRef{SHA: fmt.Sprintf("h%d", num), Repo: &ghRepo{FullName: "llm-d/router"}},
+			UpdatedAt: updated,
+		}
+	}
+
+	t.Run("304 Not Modified returns no items and preserves ETag", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			if q.Get("state") != "all" || q.Get("sort") != "updated" || q.Get("direction") != "desc" || q.Get("per_page") != "100" {
+				t.Fatalf("unexpected query params: %v", q)
+			}
+			if r.Header.Get("If-None-Match") != `"pr-etag-1"` {
+				t.Fatalf("expected If-None-Match header, got %q", r.Header.Get("If-None-Match"))
+			}
+			w.Header().Set("ETag", `"pr-etag-1"`)
+			w.Header().Set("X-RateLimit-Remaining", "4800")
+			w.WriteHeader(http.StatusNotModified)
+		}))
+		defer srv.Close()
+
+		plugin := NewPlugin(Config{StaticToken: "ghs_test", APIBaseURL: srv.URL})
+		got, err := plugin.ListPullRequestsUpdatedSince(ctx, "llm-d/router", since, `"pr-etag-1"`)
+		if err != nil {
+			t.Fatalf("ListPullRequestsUpdatedSince 304: %v", err)
+		}
+		if !got.Meta.NotModified || len(got.Items) != 0 || got.Meta.ETag != `"pr-etag-1"` || got.Meta.Remaining != 4800 {
+			t.Fatalf("unexpected 304 result: %+v", got)
+		}
+	})
+
+	t.Run("stops at first page ending before since without fetching page 3", func(t *testing.T) {
+		var pages []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			page := r.URL.Query().Get("page")
+			pages = append(pages, page)
+			if page == "1" {
+				if r.Header.Get("If-None-Match") != `"stale"` {
+					t.Fatalf("expected If-None-Match on page 1, got %q", r.Header.Get("If-None-Match"))
+				}
+				w.Header().Set("ETag", `"pr-etag-2"`)
+				batch := make([]ghPullRequest, listPageSize)
+				for i := range listPageSize {
+					batch[i] = makePR(1000-i, "open", since)
+				}
+				_ = json.NewEncoder(w).Encode(batch)
+				return
+			}
+			if r.Header.Get("If-None-Match") != "" {
+				t.Fatalf("page %s must not send If-None-Match, got %q", page, r.Header.Get("If-None-Match"))
+			}
+			if page == "2" {
+				batch := make([]ghPullRequest, listPageSize)
+				for i := range listPageSize {
+					ts := since
+					if i == listPageSize-1 {
+						ts = since.Add(-time.Second)
+					}
+					batch[i] = makePR(900-i, "closed", ts)
+				}
+				_ = json.NewEncoder(w).Encode(batch)
+				return
+			}
+			t.Fatalf("unexpected fetch of page %s after page 2 ended before since", page)
+		}))
+		defer srv.Close()
+
+		plugin := NewPlugin(Config{StaticToken: "ghs_test", APIBaseURL: srv.URL})
+		got, err := plugin.ListPullRequestsUpdatedSince(ctx, "llm-d/router", since, `"stale"`)
+		if err != nil {
+			t.Fatalf("ListPullRequestsUpdatedSince: %v", err)
+		}
+		if len(got.Items) != 200 || got.Meta.Truncated || got.Meta.ETag != `"pr-etag-2"` || len(pages) != 2 {
+			t.Fatalf("unexpected pagination result: len=%d truncated=%v pages=%v meta=%+v", len(got.Items), got.Meta.Truncated, pages, got.Meta)
+		}
+		if got.Items[199].State != "closed" {
+			t.Fatalf("expected closed PR state preserved, got %q", got.Items[199].State)
+		}
+	})
+
+	t.Run("sets Truncated when page 10 still ends at or after since", func(t *testing.T) {
+		var pages int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			pages++
+			batch := make([]ghPullRequest, listPageSize)
+			for i := range listPageSize {
+				batch[i] = makePR(pages*100+i, "open", since.Add(time.Minute))
+			}
+			_ = json.NewEncoder(w).Encode(batch)
+		}))
+		defer srv.Close()
+
+		plugin := NewPlugin(Config{StaticToken: "ghs_test", APIBaseURL: srv.URL})
+		got, err := plugin.ListPullRequestsUpdatedSince(ctx, "llm-d/router", since, "")
+		if err != nil {
+			t.Fatalf("ListPullRequestsUpdatedSince truncated: %v", err)
+		}
+		if !got.Meta.Truncated || pages != maxListPages || len(got.Items) != maxListPages*listPageSize {
+			t.Fatalf("expected Truncated=true at %d pages, got truncated=%v pages=%d items=%d", maxListPages, got.Meta.Truncated, pages, len(got.Items))
+		}
+	})
+}

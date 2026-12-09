@@ -162,6 +162,21 @@ func parseRetryAfter(raw string, serverDate time.Time) time.Duration {
 }
 
 func (p *Plugin) ListOpenPullRequests(ctx context.Context, repo string) (contract.PullRequestList, error) {
+	return p.listPullRequestsPages(ctx, repo, "open", time.Time{}, "", false)
+}
+
+func (p *Plugin) ListPullRequestsUpdatedSince(ctx context.Context, repo string, since time.Time, etag string) (contract.PullRequestList, error) {
+	return p.listPullRequestsPages(ctx, repo, "all", since, etag, true)
+}
+
+func (p *Plugin) listPullRequestsPages(
+	ctx context.Context,
+	repo string,
+	state string,
+	since time.Time,
+	etag string,
+	stopBeforeSince bool,
+) (contract.PullRequestList, error) {
 	owner, name, err := splitOwnerRepo(repo)
 	if err != nil {
 		return contract.PullRequestList{}, err
@@ -171,14 +186,22 @@ func (p *Plugin) ListOpenPullRequests(ctx context.Context, repo string) (contrac
 	combinedMeta := contract.PollMeta{Remaining: -1}
 
 	for page := 1; page <= maxListPages; page++ {
+		pageETag := ""
+		if page == 1 {
+			pageETag = etag
+		}
 		urlPath := fmt.Sprintf(
-			"/repos/%s/%s/pulls?state=open&sort=updated&direction=desc&per_page=%d&page=%d",
-			owner, name, listPageSize, page,
+			"/repos/%s/%s/pulls?state=%s&sort=updated&direction=desc&per_page=%d&page=%d",
+			owner, name, state, listPageSize, page,
 		)
-		raw, meta, err := p.doPollGet(ctx, canonicalRepo, urlPath, "")
+		raw, meta, err := p.doPollGet(ctx, canonicalRepo, urlPath, pageETag)
 		combinedMeta = mergePollMeta(combinedMeta, meta, page == 1)
 		if err != nil {
 			return contract.PullRequestList{Meta: combinedMeta}, err
+		}
+		if meta.NotModified {
+			combinedMeta.NotModified = true
+			return contract.PullRequestList{Meta: combinedMeta}, nil
 		}
 		var batch []ghPullRequest
 		if err := json.Unmarshal(raw, &batch); err != nil {
@@ -188,6 +211,9 @@ func (p *Plugin) ListOpenPullRequests(ctx context.Context, repo string) (contrac
 			items = append(items, normalizePolledPR(canonicalRepo, pr))
 		}
 		if len(batch) < listPageSize {
+			break
+		}
+		if stopBeforeSince && !since.IsZero() && batch[len(batch)-1].UpdatedAt.Before(since) {
 			break
 		}
 		if page == maxListPages {
