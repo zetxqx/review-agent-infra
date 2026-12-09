@@ -466,3 +466,130 @@ func TestListPullRequestsUpdatedSinceETagPaginationAndTruncation(t *testing.T) {
 		}
 	})
 }
+
+func TestListIssueCommentsSincePRDetectionDateAndParity(t *testing.T) {
+	ctx := context.Background()
+	since := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+
+	t.Run("304 Not Modified returns no items and Date header", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			if q.Get("sort") != "updated" || q.Get("direction") != "asc" || q.Get("per_page") != "100" || q.Get("since") != "2026-12-09T10:00:00Z" {
+				t.Fatalf("unexpected query params: %v", q)
+			}
+			if r.Header.Get("If-None-Match") != `"cmt-etag-1"` {
+				t.Fatalf("expected If-None-Match header, got %q", r.Header.Get("If-None-Match"))
+			}
+			w.Header().Set("Date", "Wed, 09 Dec 2026 10:05:00 GMT")
+			w.Header().Set("ETag", `"cmt-etag-1"`)
+			w.WriteHeader(http.StatusNotModified)
+		}))
+		defer srv.Close()
+
+		plugin := NewPlugin(Config{StaticToken: "ghs_test", APIBaseURL: srv.URL})
+		got, err := plugin.ListIssueCommentsSince(ctx, "llm-d/router", since, `"cmt-etag-1"`)
+		if err != nil {
+			t.Fatalf("ListIssueCommentsSince 304: %v", err)
+		}
+		wantDate := time.Date(2026, 12, 9, 10, 5, 0, 0, time.UTC)
+		if !got.Meta.NotModified || len(got.Items) != 0 || !got.Meta.ServerDate.Equal(wantDate) {
+			t.Fatalf("unexpected 304 comment response: %+v", got)
+		}
+	})
+
+	t.Run("normalizes html_url PRNumber, bots, maintainers, and review commands", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Date", "Wed, 09 Dec 2026 10:02:00 GMT")
+			w.Header().Set("ETag", `"cmt-etag-2"`)
+			_ = json.NewEncoder(w).Encode([]ghIssueCommentListItem{
+				{
+					ID:                1,
+					HTMLURL:           "https://github.com/llm-d/router/pull/42#issuecomment-1",
+					Body:              "/review openhands",
+					AuthorAssociation: "MEMBER",
+					User:              ghUser{Login: "alice", Type: "User"},
+					CreatedAt:         since.Add(time.Second),
+					UpdatedAt:         since.Add(time.Second),
+				},
+				{
+					ID:                2,
+					HTMLURL:           "https://github.com/llm-d/router/issues/42#issuecomment-2",
+					Body:              "/review",
+					AuthorAssociation: "OWNER",
+					User:              ghUser{Login: "alice", Type: "User"},
+					CreatedAt:         since.Add(2 * time.Second),
+					UpdatedAt:         since.Add(2 * time.Second),
+				},
+				{
+					ID:                3,
+					HTMLURL:           "https://github.com/llm-d/router/pull/43#issuecomment-3",
+					Body:              "/review",
+					AuthorAssociation: "CONTRIBUTOR",
+					User:              ghUser{Login: "helper[bot]", Type: "Bot"},
+					CreatedAt:         since.Add(3 * time.Second),
+					UpdatedAt:         since.Add(3 * time.Second),
+				},
+				{
+					ID:                4,
+					HTMLURL:           "https://github.com/llm-d/router/pull/44#issuecomment-4",
+					Body:              "```\n/review codex\n```",
+					AuthorAssociation: "OWNER",
+					User:              ghUser{Login: "alice", Type: "User"},
+					CreatedAt:         since.Add(4 * time.Second),
+					UpdatedAt:         since.Add(4 * time.Second),
+				},
+			})
+		}))
+		defer srv.Close()
+
+		plugin := NewPlugin(Config{StaticToken: "ghs_test", APIBaseURL: srv.URL})
+		got, err := plugin.ListIssueCommentsSince(ctx, "llm-d/router", since, "")
+		if err != nil {
+			t.Fatalf("ListIssueCommentsSince: %v", err)
+		}
+		if len(got.Items) != 4 || got.Meta.ETag != `"cmt-etag-2"` || got.Meta.Truncated {
+			t.Fatalf("unexpected comment list: %+v", got)
+		}
+		if got.Items[0].PRNumber != 42 || !got.Items[0].IsMaintainer || got.Items[0].IsBotAuthor || !got.Items[0].IsReviewCommand || got.Items[0].RequestedHarness != "openhands" {
+			t.Fatalf("unexpected item 0: %+v", got.Items[0])
+		}
+		if got.Items[1].PRNumber != 0 || !got.Items[1].IsReviewCommand {
+			t.Fatalf("plain issue comment must yield PRNumber=0, got %+v", got.Items[1])
+		}
+		if got.Items[2].PRNumber != 43 || got.Items[2].IsMaintainer || !got.Items[2].IsBotAuthor {
+			t.Fatalf("unexpected bot/non-maintainer item 2: %+v", got.Items[2])
+		}
+		if got.Items[3].PRNumber != 44 || got.Items[3].IsReviewCommand {
+			t.Fatalf("fenced /review must not match, got %+v", got.Items[3])
+		}
+	})
+
+	t.Run("paginates up to cap and sets Truncated", func(t *testing.T) {
+		var pages int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			pages++
+			batch := make([]ghIssueCommentListItem, listPageSize)
+			for i := range listPageSize {
+				batch[i] = ghIssueCommentListItem{
+					ID:        int64(pages*100 + i),
+					HTMLURL:   "https://github.com/llm-d/router/pull/10#issuecomment-1",
+					Body:      "ok",
+					User:      ghUser{Login: "alice", Type: "User"},
+					CreatedAt: since,
+					UpdatedAt: since,
+				}
+			}
+			_ = json.NewEncoder(w).Encode(batch)
+		}))
+		defer srv.Close()
+
+		plugin := NewPlugin(Config{StaticToken: "ghs_test", APIBaseURL: srv.URL})
+		got, err := plugin.ListIssueCommentsSince(ctx, "llm-d/router", since, "")
+		if err != nil {
+			t.Fatalf("ListIssueCommentsSince truncated: %v", err)
+		}
+		if !got.Meta.Truncated || pages != maxListPages || len(got.Items) != maxListPages*listPageSize {
+			t.Fatalf("expected Truncated=true across %d pages, got truncated=%v pages=%d len=%d", maxListPages, got.Meta.Truncated, pages, len(got.Items))
+		}
+	})
+}

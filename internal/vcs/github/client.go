@@ -49,8 +49,9 @@ type ghCommentRecord struct {
 }
 
 var (
-	_ contract.VCSPlugin       = (*Plugin)(nil)
-	_ contract.CheckLogFetcher = (*Plugin)(nil)
+	_ contract.VCSPlugin         = (*Plugin)(nil)
+	_ contract.CheckLogFetcher   = (*Plugin)(nil)
+	_ contract.PullRequestPoller = (*Plugin)(nil)
 
 	reFPMarker        = regexp.MustCompile(`<!--\s*fp:([A-Za-z0-9_-]+)\s*-->`)
 	reReviewRunMarker = regexp.MustCompile(`<!--\s*review-run:\s*([^\s>]+)(?:\s+sha:\s*([^\s>]+))?(?:\s+fps:\s*([A-Za-z0-9_,-]*))?\s*-->`)
