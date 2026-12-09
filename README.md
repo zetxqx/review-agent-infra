@@ -63,12 +63,15 @@ Run a review against a live `llm-d` gateway (pass `--upstream-kind vllm-direct` 
 
 ### Deploy to Kubernetes
 
-Build the container images and apply the manifests in `deploy/k8s/`:
+Deployment-specific values stay out of the repository. Copy `deploy/k8s/env.mk.example` to `deploy/k8s/env.mk` (ignored by Git) and set `CONTROLLER_REPO`, `DEPLOY_CONTROLLER_IMAGE`, and `WEBHOOK_HOST`. `make k8s-apply` substitutes them into `deploy/k8s/` and refuses to run when they are unset.
 
 ```bash
-make docker-build docker-build-control-plane
+make docker-push-control-plane   # pushes $(CONTROLLER_REPO):<short commit SHA>
+make k8s-diff                    # compare the rendered manifests with the cluster
 make k8s-apply
 ```
+
+To release a new controller, push the image, set `DEPLOY_CONTROLLER_IMAGE` to the new tag in `deploy/k8s/env.mk`, then run `make k8s-diff` and `make k8s-apply`.
 
 Pass `--max-runs-per-author-window` on `bin/controller` to configure the per-author sliding-window rate limit (unset or `0` means `10` runs per author per 10 minutes; a negative value such as `-1` disables the per-author limit).
 

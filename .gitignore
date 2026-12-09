@@ -21,6 +21,7 @@ python/.venv/
 *.pem
 *.key
 .review/
+deploy/k8s/env.mk
 
 # Local replay and evaluation outputs
 /runs/

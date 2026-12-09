@@ -29,7 +29,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: controller
-          image: ghcr.io/zetxqx/review-controller:0.1.0
+          image: ${CONTROLLER_IMAGE}
           args:
             - "--listen-addr=:8080"
             - "--sandbox-listen-addr=:8081"
