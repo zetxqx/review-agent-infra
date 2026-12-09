@@ -256,3 +256,270 @@ func TestInMemoryStoreWorkflowAndConcurrency(t *testing.T) {
 		t.Fatalf("expected 5 unique claims, got %d", len(claimedIDs))
 	}
 }
+
+func TestInMemoryStoreRetentionTTLAndCaps(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	s := NewInMemoryStoreWithConfig(MemoryRetentionConfig{
+		PruneInterval:   time.Minute,
+		DeliveryTTL:     10 * time.Minute,
+		MaxDeliveries:   3,
+		TerminalRunTTL:  30 * time.Minute,
+		MaxTerminalRuns: 2,
+		FingerprintTTL:  30 * time.Minute,
+		MaxFingerprints: 3,
+		FeedbackTTL:     30 * time.Minute,
+		MaxFeedback:     2,
+		ExecutionTTL:    30 * time.Minute,
+		MaxExecutions:   2,
+	})
+	s.SetClock(clock)
+
+	for i := range 5 {
+		id, inserted, err := s.EnqueueOrSupersede(ctx, &reviewv1.ReviewEvent{
+			EventId:     uuid.NewString(),
+			EventKind:   reviewv1.EventKind_EVENT_KIND_REVIEW,
+			Repo:        "llm-d/router",
+			PrNumber:    int32(i + 1),
+			BaseSha:     "b0",
+			HeadSha:     "h0",
+			PrBody:      "large PR body",
+			TriggerType: reviewv1.TriggerType_TRIGGER_TYPE_AUTO,
+		}, 0)
+		if err != nil || !inserted || id == uuid.Nil {
+			t.Fatalf("enqueue #%d failed: id=%v inserted=%v err=%v", i, id, inserted, err)
+		}
+	}
+	if len(s.deliveries) != 3 {
+		t.Fatalf("expected deliveries capped at 3, got %d", len(s.deliveries))
+	}
+
+	activeQueuedID, ok, err := s.EnqueueOrSupersede(ctx, &reviewv1.ReviewEvent{
+		EventId:     "deliv-active-queued",
+		EventKind:   reviewv1.EventKind_EVENT_KIND_REVIEW,
+		Repo:        "llm-d/router",
+		PrNumber:    999,
+		BaseSha:     "b0",
+		HeadSha:     "h999",
+		PrBody:      "keep active queued body",
+		TriggerType: reviewv1.TriggerType_TRIGGER_TYPE_AUTO,
+	}, time.Hour)
+	if err != nil || !ok {
+		t.Fatalf("enqueue active queued run failed: ok=%v err=%v", ok, err)
+	}
+
+	var doneIDs []uuid.UUID
+	for i := range 4 {
+		rec, err := s.ClaimNextRun(ctx, "w1", time.Hour)
+		if err != nil || rec == nil {
+			t.Fatalf("claim #%d failed: rec=%v err=%v", i, rec, err)
+		}
+		if rec.PRBody != "large PR body" {
+			t.Fatalf("expected PRBody intact on claimed run, got %q", rec.PRBody)
+		}
+		if ok, err := s.MarkPublishing(ctx, rec.ID, "w1"); err != nil || !ok {
+			t.Fatalf("mark publishing #%d failed: ok=%v err=%v", i, ok, err)
+		}
+		if err := s.SavePublishedFingerprints(ctx, rec.Repo, rec.PRNumber, rec.ID, "openhands", []PublishedItem{
+			{Fingerprint: "fp-" + rec.ID.String(), Category: "correctness", CommentID: int64(100 + i)},
+		}); err != nil {
+			t.Fatalf("save fingerprints #%d failed: %v", i, err)
+		}
+		if ok, err := s.MarkDoneIfActive(ctx, rec.ID, "w1"); err != nil || !ok {
+			t.Fatalf("mark done #%d failed: ok=%v err=%v", i, ok, err)
+		}
+		if err := s.RecordHarnessExecution(ctx, HarnessExecutionRecord{
+			RunID:             rec.ID,
+			ShardIndex:        0,
+			Attempt:           0,
+			Role:              "primary",
+			HarnessProfile:    "openhands",
+			FindingsPublished: 1,
+			PromptTokens:      100,
+			CompletionTokens:  20,
+			DurationMs:        500,
+			Report:            &reviewv1.ReviewReport{Summary: "drop me"},
+		}); err != nil {
+			t.Fatalf("record execution #%d failed: %v", i, err)
+		}
+		doneIDs = append(doneIDs, rec.ID)
+	}
+
+	activeRunning, err := s.ClaimNextRun(ctx, "w-active", time.Hour)
+	if err != nil || activeRunning == nil {
+		t.Fatalf("expected 5th run still claimable: rec=%v err=%v", activeRunning, err)
+	}
+
+	if s.terminalRuns != 2 {
+		t.Fatalf("expected terminalRuns capped at 2, got %d", s.terminalRuns)
+	}
+	if _, exists := s.runs[doneIDs[0]]; exists {
+		t.Fatalf("expected oldest terminal run evicted")
+	}
+	if _, exists := s.runs[doneIDs[1]]; exists {
+		t.Fatalf("expected second oldest terminal run evicted")
+	}
+	for _, keepID := range []uuid.UUID{doneIDs[2], doneIDs[3], activeRunning.ID, activeQueuedID} {
+		if _, exists := s.runs[keepID]; !exists {
+			t.Fatalf("expected run %s retained", keepID)
+		}
+	}
+	if s.runs[doneIDs[3]].rec.PRBody != "" {
+		t.Fatalf("expected terminal run PRBody cleared, got %q", s.runs[doneIDs[3]].rec.PRBody)
+	}
+	if len(s.runOrder) != 2 {
+		t.Fatalf("expected runOrder compacted to 2 active runs, got %d", len(s.runOrder))
+	}
+	if len(s.fingerprints) != 3 {
+		t.Fatalf("expected fingerprints capped at 3, got %d", len(s.fingerprints))
+	}
+	if len(s.feedback) != 2 {
+		t.Fatalf("expected feedback capped at 2, got %d", len(s.feedback))
+	}
+	if len(s.executions) != 2 {
+		t.Fatalf("expected executions capped at 2, got %d", len(s.executions))
+	}
+	for _, ex := range s.executions {
+		if ex.rec.Report != nil {
+			t.Fatalf("expected stored execution Report cleared to bound memory")
+		}
+	}
+
+	advance(40 * time.Minute)
+	s.Prune()
+
+	if len(s.deliveries) != 0 {
+		t.Fatalf("expected all expired deliveries pruned, got %d", len(s.deliveries))
+	}
+	if s.terminalRuns != 0 {
+		t.Fatalf("expected all expired terminal runs pruned, got %d", s.terminalRuns)
+	}
+	if len(s.runs) != 2 {
+		t.Fatalf("expected 2 active runs preserved past terminal TTL, got %d", len(s.runs))
+	}
+	if len(s.fingerprints) != 0 || len(s.feedback) != 0 || len(s.executions) != 0 {
+		t.Fatalf("expected expired fingerprints/feedback/executions empty, got %d/%d/%d", len(s.fingerprints), len(s.feedback), len(s.executions))
+	}
+
+	if ok, err := s.ReleaseLeaseToQueued(ctx, activeRunning.ID, "w-active"); err != nil || !ok {
+		t.Fatalf("release active run failed: ok=%v err=%v", ok, err)
+	}
+	reclaimed, err := s.ClaimNextRun(ctx, "w-retry", time.Hour)
+	if err != nil || reclaimed == nil || reclaimed.ID != activeRunning.ID || reclaimed.PRBody != "large PR body" {
+		t.Fatalf("expected PRBody preserved across requeue, got %+v err=%v", reclaimed, err)
+	}
+}
+
+func TestInMemoryStoreAutomaticTTLPruneAndReusedDeliveryID(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC)
+	s := NewInMemoryStoreWithConfig(MemoryRetentionConfig{
+		DeliveryTTL:    5 * time.Minute,
+		TerminalRunTTL: 10 * time.Minute,
+	})
+	s.SetClock(func() time.Time { return now })
+
+	ev := &reviewv1.ReviewEvent{
+		EventId:     "deliv-repeat",
+		EventKind:   reviewv1.EventKind_EVENT_KIND_REVIEW,
+		Repo:        "llm-d/router",
+		PrNumber:    7,
+		BaseSha:     "b1",
+		HeadSha:     "h1",
+		TriggerType: reviewv1.TriggerType_TRIGGER_TYPE_AUTO,
+	}
+	id1, inserted, err := s.EnqueueOrSupersede(ctx, ev, 0)
+	if err != nil || !inserted {
+		t.Fatalf("first enqueue failed: %v %v", inserted, err)
+	}
+	rec, err := s.ClaimNextRun(ctx, "w1", time.Minute)
+	if err != nil || rec == nil || rec.ID != id1 {
+		t.Fatalf("claim failed: %v %v", rec, err)
+	}
+	if ok, err := s.MarkDoneIfActive(ctx, id1, "w1"); err != nil || !ok {
+		t.Fatalf("mark done failed: %v %v", ok, err)
+	}
+
+	now = now.Add(11 * time.Minute)
+	id2, inserted2, err := s.EnqueueOrSupersede(ctx, ev, 0)
+	if err != nil || !inserted2 || id2 == id1 {
+		t.Fatalf("expected delivery and terminal run automatically pruned after TTL, got id=%v inserted=%v err=%v", id2, inserted2, err)
+	}
+}
+
+func TestInMemoryStoreRetentionConcurrency(t *testing.T) {
+	ctx := context.Background()
+	s := NewInMemoryStoreWithConfig(MemoryRetentionConfig{
+		PruneInterval:   time.Millisecond,
+		DeliveryTTL:     time.Hour,
+		MaxDeliveries:   16,
+		TerminalRunTTL:  time.Hour,
+		MaxTerminalRuns: 8,
+		FingerprintTTL:  time.Hour,
+		MaxFingerprints: 16,
+		FeedbackTTL:     time.Hour,
+		MaxFeedback:     8,
+		ExecutionTTL:    time.Hour,
+		MaxExecutions:   8,
+	})
+
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := range 25 {
+				pr := int32(worker*100 + i)
+				id, ok, err := s.EnqueueOrSupersede(ctx, &reviewv1.ReviewEvent{
+					EventId:     uuid.NewString(),
+					EventKind:   reviewv1.EventKind_EVENT_KIND_REVIEW,
+					Repo:        "llm-d/router",
+					PrNumber:    pr,
+					BaseSha:     "b",
+					HeadSha:     "h",
+					TriggerType: reviewv1.TriggerType_TRIGGER_TYPE_AUTO,
+				}, 0)
+				if err != nil || !ok {
+					t.Errorf("enqueue failed: ok=%v err=%v", ok, err)
+					return
+				}
+				rec, err := s.ClaimNextRun(ctx, "w", time.Minute)
+				if err != nil {
+					t.Errorf("claim failed: %v", err)
+					return
+				}
+				if rec != nil {
+					_ = s.SavePublishedFingerprints(ctx, rec.Repo, rec.PRNumber, rec.ID, "openhands", []PublishedItem{
+						{Fingerprint: id.String(), Category: "correctness", CommentID: int64(pr + 1)},
+					})
+					_, _ = s.MarkDoneIfActive(ctx, rec.ID, "w")
+					_ = s.RecordHarnessExecution(ctx, HarnessExecutionRecord{
+						RunID:          rec.ID,
+						Role:           "primary",
+						HarnessProfile: "openhands",
+						Report:         &reviewv1.ReviewReport{Summary: "x"},
+					})
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	s.Prune()
+
+	if len(s.deliveries) > 16 || s.terminalRuns > 8 || len(s.fingerprints) > 16 || len(s.feedback) > 8 || len(s.executions) > 8 {
+		t.Fatalf("caps violated after concurrent load: deliveries=%d terminalRuns=%d fps=%d feedback=%d execs=%d",
+			len(s.deliveries), s.terminalRuns, len(s.fingerprints), len(s.feedback), len(s.executions))
+	}
+}

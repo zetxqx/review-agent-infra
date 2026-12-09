@@ -867,3 +867,71 @@ func TestPublishedInlineCommentsUseCleanRepoRelativePaths(t *testing.T) {
 		}
 	}
 }
+
+func TestSlidingWindowLimiterEvictsExpiredAndCapsBuckets(t *testing.T) {
+	base := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	window := time.Minute
+	limiter := NewSlidingWindowLimiterWithCap(3)
+
+	if !limiter.Allow("actor:a", base, window, 1) {
+		t.Fatal("expected actor:a allowed")
+	}
+	if limiter.Allow("actor:a", base.Add(10*time.Second), window, 1) {
+		t.Fatal("expected actor:a rate-limited within window")
+	}
+	if !limiter.Allow("actor:b", base.Add(20*time.Second), window, 1) {
+		t.Fatal("expected actor:b allowed")
+	}
+	if !limiter.Allow("actor:c", base.Add(30*time.Second), window, 1) {
+		t.Fatal("expected actor:c allowed")
+	}
+	if limiter.Len() != 3 {
+		t.Fatalf("expected 3 buckets, got %d", limiter.Len())
+	}
+
+	if !limiter.Allow("actor:d", base.Add(40*time.Second), window, 1) {
+		t.Fatal("expected actor:d allowed with cap eviction")
+	}
+	if limiter.Len() != 3 {
+		t.Fatalf("expected bucket count capped at 3, got %d", limiter.Len())
+	}
+	if limiter.Allow("actor:c", base.Add(45*time.Second), window, 1) {
+		t.Fatal("expected newer active bucket actor:c retained and still rate-limited")
+	}
+	if !limiter.Allow("actor:a", base.Add(45*time.Second), window, 1) {
+		t.Fatal("expected oldest bucket actor:a evicted when cap was exceeded")
+	}
+
+	later := base.Add(3 * time.Minute)
+	if !limiter.Allow("actor:fresh", later, window, 2) {
+		t.Fatal("expected actor:fresh allowed after window elapsed")
+	}
+	if limiter.Len() != 1 {
+		t.Fatalf("expected expired idle buckets swept automatically, got %d", limiter.Len())
+	}
+
+	limiter.Prune(later.Add(2 * time.Minute))
+	if limiter.Len() != 0 {
+		t.Fatalf("expected Prune to clear all expired buckets, got %d", limiter.Len())
+	}
+}
+
+func TestSlidingWindowLimiterConcurrency(t *testing.T) {
+	limiter := NewSlidingWindowLimiterWithCap(8)
+	base := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 50 {
+				bucket := fmt.Sprintf("actor:%d-%d", id, i%16)
+				limiter.Allow(bucket, base.Add(time.Duration(i)*time.Second), 10*time.Second, 2)
+			}
+		}(g)
+	}
+	wg.Wait()
+	if limiter.Len() > 8 {
+		t.Fatalf("expected bucket count <= 8 under concurrency, got %d", limiter.Len())
+	}
+}
