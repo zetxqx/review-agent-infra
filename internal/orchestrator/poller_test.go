@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -678,6 +679,9 @@ func TestTriggerPollerMissingPRComment404And410SkippedWithoutBlocking(t *testing
 	if err := poller.PollOnce(ctx); err != nil {
 		t.Fatalf("404/410 on missing PRs must not fail tick or block later comments, got %v", err)
 	}
+	if !poller.states["llm-d/router"].backoffUntil.IsZero() {
+		t.Fatalf("404/410 on GetPullRequest must not trigger repo-level backoff, got %v", poller.states["llm-d/router"].backoffUntil)
+	}
 	if _, seen404 := poller.states["llm-d/router"].seenComments[101]; !seen404 {
 		t.Fatal("expected 404 comment recorded in seenComments")
 	}
@@ -693,7 +697,14 @@ func TestTriggerPollerMissingPRComment404And410SkippedWithoutBlocking(t *testing
 	}
 
 	comments = []contract.PolledComment{
-		{ID: 104, PRNumber: 403, Author: "alice", IsMaintainer: true, IsReviewCommand: true, CreatedAt: now.Add(4 * time.Second), UpdatedAt: now.Add(4 * time.Second)},
+		{ID: 105, PRNumber: 999, Author: "alice", IsMaintainer: true, IsReviewCommand: true, CreatedAt: now.Add(4 * time.Second), UpdatedAt: now.Add(4 * time.Second)},
+	}
+	if err := poller.PollOnce(ctx); err == nil {
+		t.Fatal("expected nil PolledPR without error to fail cleanly instead of panicking")
+	}
+
+	comments = []contract.PolledComment{
+		{ID: 104, PRNumber: 403, Author: "alice", IsMaintainer: true, IsReviewCommand: true, CreatedAt: now.Add(5 * time.Second), UpdatedAt: now.Add(5 * time.Second)},
 	}
 	if err := poller.PollOnce(ctx); err == nil {
 		t.Fatal("expected 403 on GetPullRequest to stop and return error")
@@ -701,11 +712,236 @@ func TestTriggerPollerMissingPRComment404And410SkippedWithoutBlocking(t *testing
 	if _, seen403 := poller.states["llm-d/router"].seenComments[104]; seen403 {
 		t.Fatal("403 comment must not be marked seen")
 	}
-
-	comments = []contract.PolledComment{
-		{ID: 105, PRNumber: 999, Author: "alice", IsMaintainer: true, IsReviewCommand: true, CreatedAt: now.Add(5 * time.Second), UpdatedAt: now.Add(5 * time.Second)},
+	if poller.states["llm-d/router"].backoffUntil.IsZero() {
+		t.Fatal("expected permanent 403 on GetPullRequest to set repo backoffUntil")
 	}
-	if err := poller.PollOnce(ctx); err == nil {
-		t.Fatal("expected nil PolledPR without error to fail cleanly instead of panicking")
+}
+
+func TestTriggerPollerTruncatedBaselineLargeRepoRule(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	st := store.NewInMemoryStore()
+	st.SetClock(func() time.Time { return now })
+	orch, tel := newTestPollerOrchestrator(t, st, Config{DebounceWindow: 0, Now: func() time.Time { return now }})
+
+	phase := 0
+	fake := &fakePRPoller{
+		openFn: func(repo string) (contract.PullRequestList, error) {
+			return contract.PullRequestList{
+				Items: []contract.PolledPR{
+					{Repo: repo, Number: 1000, State: "open", BaseSHA: "b0", HeadSHA: "h1000", Author: "alice", IsMaintainer: true, CreatedAt: now.Add(-time.Hour), UpdatedAt: now},
+				},
+				Meta: contract.PollMeta{Remaining: 5000, ServerDate: now, Truncated: true},
+			}, nil
+		},
+		updatedFn: func(repo string, since time.Time, etag string) (contract.PullRequestList, error) {
+			switch phase {
+			case 1:
+				return contract.PullRequestList{
+					Items: []contract.PolledPR{
+						{Repo: repo, Number: 5, State: "open", BaseSHA: "b0", HeadSHA: "h5_old", Author: "bob", IsMaintainer: true, CreatedAt: now.Add(-2 * time.Hour), UpdatedAt: now.Add(time.Second)},
+						{Repo: repo, Number: 1001, State: "open", BaseSHA: "b0", HeadSHA: "h1001", Author: "carol", IsMaintainer: true, CreatedAt: now.Add(time.Second), UpdatedAt: now.Add(2 * time.Second)},
+					},
+					Meta: contract.PollMeta{Remaining: 5000, ServerDate: now.Add(2 * time.Second)},
+				}, nil
+			case 2:
+				return contract.PullRequestList{
+					Items: []contract.PolledPR{
+						{Repo: repo, Number: 5, State: "open", BaseSHA: "b0", HeadSHA: "h5_new", Author: "bob", IsMaintainer: true, CreatedAt: now.Add(-2 * time.Hour), UpdatedAt: now.Add(3 * time.Second)},
+					},
+					Meta: contract.PollMeta{Remaining: 5000, ServerDate: now.Add(3 * time.Second)},
+				}, nil
+			default:
+				return contract.PullRequestList{Meta: contract.PollMeta{NotModified: true, Remaining: 5000}}, nil
+			}
+		},
+	}
+
+	poller := NewTriggerPoller(orch, fake, []string{"llm-d/router"}, tel)
+	if err := poller.PollOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if poller.states["llm-d/router"].baselineComplete {
+		t.Fatal("expected baselineComplete=false on truncated baseline")
+	}
+	if !strings.Contains(tel.Render(), `review_poll_truncated_total{repo="llm-d/router"} 1`) {
+		t.Fatalf("expected truncated counter metric:\n%s", tel.Render())
+	}
+
+	phase = 1
+	if err := poller.PollOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rec1, err := st.ClaimNextRun(ctx, "w1", time.Minute)
+	if err != nil || rec1 == nil || rec1.PRNumber != 1001 {
+		t.Fatalf("expected only post-baseline PR 1001 reviewed, got %+v err=%v", rec1, err)
+	}
+	if recExtra, err := st.ClaimNextRun(ctx, "w1", time.Minute); err != nil || recExtra != nil {
+		t.Fatalf("pre-baseline PR 5 must be seeded silently without event, got %+v err=%v", recExtra, err)
+	}
+
+	phase = 2
+	if err := poller.PollOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rec2, err := st.ClaimNextRun(ctx, "w1", time.Minute)
+	if err != nil || rec2 == nil || rec2.PRNumber != 5 || rec2.HeadSHA != "h5_new" {
+		t.Fatalf("expected subsequent push on pre-baseline PR 5 reviewed normally, got %+v err=%v", rec2, err)
+	}
+}
+
+func TestTriggerPollerPermanentPerRepoErrorIsolation(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	st := store.NewInMemoryStore()
+	st.SetClock(func() time.Time { return now })
+	orch, tel := newTestPollerOrchestrator(t, st, Config{Now: func() time.Time { return now }})
+
+	// key: repository slug; value: number of poll calls
+	calls := make(map[string]int)
+	fake := &fakePRPoller{
+		openFn: func(repo string) (contract.PullRequestList, error) {
+			calls[repo]++
+			if repo == "llm-d/forbidden" {
+				return contract.PullRequestList{Meta: contract.PollMeta{Remaining: 5000}}, testHTTPStatusErr{code: 403, msg: "forbidden"}
+			}
+			return contract.PullRequestList{Meta: contract.PollMeta{Remaining: 5000, ServerDate: now}}, nil
+		},
+		updatedFn: func(repo string, since time.Time, etag string) (contract.PullRequestList, error) {
+			calls[repo]++
+			return contract.PullRequestList{Meta: contract.PollMeta{NotModified: true, Remaining: 5000}}, nil
+		},
+		commentsFn: func(repo string, since time.Time, etag string) (contract.IssueCommentList, error) {
+			return contract.IssueCommentList{Meta: contract.PollMeta{NotModified: true, Remaining: 5000, ServerDate: now}}, nil
+		},
+	}
+
+	poller := NewTriggerPoller(orch, fake, []string{"llm-d/forbidden", "llm-d/healthy"}, tel)
+	_ = poller.PollOnce(ctx)
+	_ = poller.PollOnce(ctx)
+	if calls["llm-d/forbidden"] != 1 || calls["llm-d/healthy"] != 2 {
+		t.Fatalf("expected forbidden repo backed off and healthy repo still polling, got calls=%v", calls)
+	}
+
+	now = now.Add(6 * time.Minute)
+	_ = poller.PollOnce(ctx)
+	if calls["llm-d/forbidden"] != 2 || calls["llm-d/healthy"] != 3 {
+		t.Fatalf("expected forbidden repo retried after 5m backoff, got calls=%v", calls)
+	}
+}
+
+func TestTriggerPollerRunBackoffAndContextCancellation(t *testing.T) {
+	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	st := store.NewInMemoryStore()
+	orch, tel := newTestPollerOrchestrator(t, st, Config{Now: func() time.Time { return now }})
+
+	type tickSpec struct {
+		meta contract.PollMeta
+		err  error
+	}
+	script := []tickSpec{
+		{meta: contract.PollMeta{Remaining: 4999, ServerDate: now}},
+		{meta: contract.PollMeta{Remaining: 400, ServerDate: now}},
+		{meta: contract.PollMeta{Remaining: 50, ResetAt: now.Add(12 * time.Minute), ServerDate: now}},
+		{meta: contract.PollMeta{Remaining: -1}, err: &contract.RateLimitError{StatusCode: 403, Primary: false, ResetAt: now.Add(20 * time.Minute), Message: "secondary rate limit"}},
+		{meta: contract.PollMeta{Remaining: -1}, err: &contract.RateLimitError{StatusCode: 429, Primary: false}},
+		{meta: contract.PollMeta{Remaining: -1}, err: &contract.RateLimitError{StatusCode: 429, Primary: false}},
+		{meta: contract.PollMeta{Remaining: -1}, err: &contract.RateLimitError{StatusCode: 429, Primary: false}},
+		{meta: contract.PollMeta{Remaining: -1}, err: &contract.RateLimitError{StatusCode: 429, Primary: false}},
+		{meta: contract.PollMeta{Remaining: -1}, err: &contract.RateLimitError{StatusCode: 403, Primary: true, ResetAt: now.Add(20 * time.Minute)}},
+		{meta: contract.PollMeta{Remaining: -1}, err: &contract.RateLimitError{StatusCode: 403, Primary: true, ResetAt: now.Add(2 * time.Hour)}},
+		{meta: contract.PollMeta{Remaining: -1}, err: &contract.RateLimitError{StatusCode: 429, Primary: true, RetryAfter: 45 * time.Second, ResetAt: now.Add(20 * time.Minute)}},
+		{meta: contract.PollMeta{Remaining: -1}, err: &contract.RateLimitError{StatusCode: 429, Primary: false, RetryAfter: time.Duration(math.MaxInt64)}},
+		{meta: contract.PollMeta{Remaining: 4500, ServerDate: now}},
+	}
+
+	step := 0
+	fake := &fakePRPoller{
+		openFn: func(repo string) (contract.PullRequestList, error) {
+			s := script[step]
+			step++
+			return contract.PullRequestList{Meta: s.meta}, s.err
+		},
+		updatedFn: func(repo string, since time.Time, etag string) (contract.PullRequestList, error) {
+			s := script[step]
+			step++
+			return contract.PullRequestList{Meta: s.meta}, s.err
+		},
+		commentsFn: func(repo string, since time.Time, etag string) (contract.IssueCommentList, error) {
+			return contract.IssueCommentList{Meta: contract.PollMeta{NotModified: true, Remaining: -1, ServerDate: now}}, nil
+		},
+	}
+
+	poller := NewTriggerPoller(orch, fake, []string{"llm-d/router"}, tel)
+	ctx, cancel := context.WithCancel(context.Background())
+	var sleeps []time.Duration
+	poller.sleep = func(_ context.Context, d time.Duration) bool {
+		sleeps = append(sleeps, d)
+		if len(sleeps) >= len(script) {
+			cancel()
+			return false
+		}
+		return true
+	}
+
+	poller.Run(ctx, 30*time.Second)
+
+	wantSleeps := []time.Duration{
+		30 * time.Second,
+		60 * time.Second,
+		12 * time.Minute,
+		30 * time.Second,
+		60 * time.Second,
+		120 * time.Second,
+		240 * time.Second,
+		5 * time.Minute,
+		20 * time.Minute,
+		time.Hour,
+		45 * time.Second,
+		time.Hour,
+		30 * time.Second,
+	}
+	if len(sleeps) != len(wantSleeps) {
+		t.Fatalf("got sleeps %v, want %v", sleeps, wantSleeps)
+	}
+	for i := range wantSleeps {
+		if sleeps[i] != wantSleeps[i] {
+			t.Fatalf("sleep[%d] = %v, want %v (all=%v)", i, sleeps[i], wantSleeps[i], sleeps)
+		}
+	}
+
+	multiPoller := NewTriggerPoller(orch, &fakePRPoller{
+		openFn: func(repo string) (contract.PullRequestList, error) {
+			if repo == "llm-d/first" {
+				return contract.PullRequestList{Meta: contract.PollMeta{Remaining: 50, ResetAt: now.Add(12 * time.Minute), ServerDate: now}}, nil
+			}
+			return contract.PullRequestList{Meta: contract.PollMeta{Remaining: 50, ServerDate: now}}, nil
+		},
+	}, []string{"llm-d/first", "llm-d/second"}, tel)
+	multiCtx, multiCancel := context.WithCancel(context.Background())
+	var multiSleep time.Duration
+	multiPoller.sleep = func(_ context.Context, d time.Duration) bool {
+		multiSleep = d
+		multiCancel()
+		return false
+	}
+	multiPoller.Run(multiCtx, 30*time.Second)
+	if multiSleep != 12*time.Minute {
+		t.Fatalf("expected ResetAt from first repo preserved when second repo omitted ResetAt, got sleep %v", multiSleep)
+	}
+
+	cancelCtx, cancelReal := context.WithCancel(context.Background())
+	pollerRealSleep := NewTriggerPoller(orch, &fakePRPoller{}, []string{"llm-d/router"}, tel)
+	done := make(chan struct{})
+	go func() {
+		pollerRealSleep.Run(cancelCtx, time.Hour)
+		close(done)
+	}()
+	time.Sleep(15 * time.Millisecond)
+	cancelReal()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Run did not exit promptly on ctx.Done() during sleep")
 	}
 }
