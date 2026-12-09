@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRegistryPrometheusExposition(t *testing.T) {
@@ -42,5 +43,47 @@ func TestRegistryPrometheusExposition(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Fatalf("metrics output missing %q:\n%s", want, text)
 		}
+	}
+}
+
+func TestRegistryPollMetricsAndGauges(t *testing.T) {
+	var nilReg *Registry
+	nilReg.IncPollRequest("a/b", "pulls", "200")
+	nilReg.IncPollEvent("a/b", "auto")
+	nilReg.IncPollTruncated("a/b")
+	nilReg.SetPollLastSuccess("a/b", time.Unix(1796810000, 0))
+	nilReg.SetGitHubRateLimitRemaining(4500)
+
+	reg := NewRegistry()
+	reg.IncPollRequest("llm-d/router", "pulls", "304")
+	reg.IncPollRequest("llm-d/router", "comments", "200")
+	reg.IncPollEvent("llm-d/router", "auto")
+	reg.IncPollTruncated("llm-d/router")
+	reg.SetPollLastSuccess("llm-d/router", time.Unix(1796810000, 0))
+	reg.SetPollLastSuccess("llm-d/router", time.Unix(1796810030, 0))
+	reg.SetGitHubRateLimitRemaining(4999)
+	reg.SetGitHubRateLimitRemaining(4800)
+	reg.SetGitHubRateLimitRemaining(-1)
+
+	text := reg.Render()
+	for _, want := range []string{
+		`# TYPE review_poll_requests_total counter`,
+		`review_poll_requests_total{repo="llm-d/router",endpoint="comments",status="200"} 1`,
+		`review_poll_requests_total{repo="llm-d/router",endpoint="pulls",status="304"} 1`,
+		`# TYPE review_poll_events_total counter`,
+		`review_poll_events_total{repo="llm-d/router",kind="auto"} 1`,
+		`# TYPE review_poll_truncated_total counter`,
+		`review_poll_truncated_total{repo="llm-d/router"} 1`,
+		`# TYPE review_poll_last_success_timestamp_seconds gauge`,
+		`review_poll_last_success_timestamp_seconds{repo="llm-d/router"} 1796810030`,
+		`# TYPE review_github_ratelimit_remaining gauge`,
+		`review_github_ratelimit_remaining 4800`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("metrics output missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "1796810000") || strings.Contains(text, "4999") {
+		t.Fatalf("expected gauges to overwrite previous values:\n%s", text)
 	}
 }
