@@ -14,6 +14,15 @@ import (
 	"github.com/zetxqx/review-agent-infra/pkg/contract"
 )
 
+const (
+	defaultTriggerPollInterval = 30 * time.Second
+	rateLimitBaseBackoff       = 30 * time.Second
+	maxPollBackoff             = 5 * time.Minute
+	maxRateLimitResetSleep     = time.Hour
+	lowQuotaDoubleThreshold    = 500
+	lowQuotaPauseThreshold     = 100
+)
+
 type repoPollState struct {
 	initialized          bool
 	baselineComplete     bool
@@ -36,6 +45,7 @@ type TriggerPoller struct {
 	// key: repository "owner/repo" slug; value: per-repository snapshot and polling cursors
 	states map[string]*repoPollState
 	now    func() time.Time
+	sleep  func(context.Context, time.Duration) bool
 }
 
 func NewTriggerPoller(orch *Orchestrator, poller contract.PullRequestPoller, repos []string, tel *telemetry.Registry) *TriggerPoller {
@@ -69,20 +79,114 @@ func NewTriggerPoller(orch *Orchestrator, poller contract.PullRequestPoller, rep
 		tel:    tel,
 		states: states,
 		now:    nowFn,
+		sleep:  defaultPollSleep,
+	}
+}
+
+type pollTickQuota struct {
+	hasRemaining bool
+	remaining    int
+	resetAt      time.Time
+}
+
+func (p *TriggerPoller) Run(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = defaultTriggerPollInterval
+	}
+	rateLimitAttempts := 0
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		quota, rlErr, _ := p.pollTick(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+
+		var sleepDur time.Duration
+		if rlErr != nil {
+			now := p.now()
+			switch {
+			case rlErr.RetryAfter > 0:
+				sleepDur = min(rlErr.RetryAfter, maxRateLimitResetSleep)
+			case rlErr.Primary && !rlErr.ResetAt.IsZero() && rlErr.ResetAt.After(now):
+				sleepDur = min(rlErr.ResetAt.Sub(now), maxRateLimitResetSleep)
+			default:
+				shift := min(rateLimitAttempts, 4)
+				sleepDur = min(rateLimitBaseBackoff<<shift, maxPollBackoff)
+			}
+			rateLimitAttempts++
+		} else {
+			rateLimitAttempts = 0
+			sleepDur = interval
+			now := p.now()
+			if quota.hasRemaining {
+				if quota.remaining < lowQuotaPauseThreshold && !quota.resetAt.IsZero() && quota.resetAt.After(now) {
+					if pause := quota.resetAt.Sub(now); pause > sleepDur {
+						sleepDur = pause
+					}
+				} else if quota.remaining < lowQuotaDoubleThreshold {
+					if doubled := min(interval*2, maxPollBackoff); doubled > sleepDur {
+						sleepDur = doubled
+					}
+				}
+			}
+		}
+
+		if !p.sleep(ctx, sleepDur) {
+			return
+		}
 	}
 }
 
 func (p *TriggerPoller) PollOnce(ctx context.Context) error {
-	var firstErr error
-	for _, repo := range p.repos {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if _, err := p.pollRepo(ctx, repo); err != nil && firstErr == nil {
-			firstErr = err
-		}
+	_, rlErr, firstErr := p.pollTick(ctx)
+	if rlErr != nil {
+		return rlErr
 	}
 	return firstErr
+}
+
+func (p *TriggerPoller) pollTick(ctx context.Context) (pollTickQuota, *contract.RateLimitError, error) {
+	var quota pollTickQuota
+	var firstErr error
+	now := p.now()
+
+	for _, repo := range p.repos {
+		if ctx.Err() != nil {
+			return quota, nil, ctx.Err()
+		}
+		st := p.states[repo]
+		if !st.backoffUntil.IsZero() && now.Before(st.backoffUntil) {
+			continue
+		}
+		meta, err := p.pollRepo(ctx, repo)
+		if meta.Remaining >= 0 {
+			quota.hasRemaining = true
+			quota.remaining = meta.Remaining
+			if !meta.ResetAt.IsZero() {
+				quota.resetAt = meta.ResetAt
+			}
+		}
+		if err != nil {
+			var rlErr *contract.RateLimitError
+			if errors.As(err, &rlErr) {
+				return quota, rlErr, err
+			}
+			if isPermanentRepoError(err) {
+				slog.Error("permanent error polling repository; backing off", "repo", repo, "backoff", maxPollBackoff, "error", err)
+				st.backoffUntil = p.now().Add(maxPollBackoff)
+			} else {
+				slog.Warn("transient error polling repository", "repo", repo, "error", err)
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else {
+			st.backoffUntil = time.Time{}
+		}
+	}
+	return quota, nil, firstErr
 }
 
 func (p *TriggerPoller) pollRepo(ctx context.Context, repo string) (contract.PollMeta, error) {
@@ -229,6 +333,10 @@ func (p *TriggerPoller) applyPRTransitions(ctx context.Context, repo string, st 
 		}
 
 		if pr.Draft {
+			st.openPRs[pr.Number] = pr
+			continue
+		}
+		if !st.baselineComplete && !pr.CreatedAt.IsZero() && pr.CreatedAt.Before(st.baselineAt) {
 			st.openPRs[pr.Number] = pr
 			continue
 		}
@@ -434,6 +542,24 @@ func isNotFoundOrGoneError(err error) bool {
 	return ok && (code == http.StatusNotFound || code == http.StatusGone)
 }
 
+func isPermanentRepoError(err error) bool {
+	code, ok := httpStatusCode(err)
+	return ok && (code == http.StatusForbidden || code == http.StatusNotFound)
+}
+
+func defaultPollSleep(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
 func buildAutoReviewEvent(repo string, pr contract.PolledPR) *reviewv1.ReviewEvent {
 	return &reviewv1.ReviewEvent{
 		EventId:      "",
