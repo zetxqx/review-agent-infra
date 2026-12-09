@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 
 	reviewv1 "github.com/zetxqx/review-agent-infra/gen/go/review/v1"
 )
@@ -38,15 +39,17 @@ type ghRef struct {
 }
 
 type ghPullRequest struct {
-	Number            int    `json:"number"`
-	State             string `json:"state"`
-	Draft             bool   `json:"draft"`
-	Title             string `json:"title"`
-	Body              string `json:"body"`
-	AuthorAssociation string `json:"author_association"`
-	User              ghUser `json:"user"`
-	Base              ghRef  `json:"base"`
-	Head              ghRef  `json:"head"`
+	Number            int       `json:"number"`
+	State             string    `json:"state"`
+	Draft             bool      `json:"draft"`
+	Title             string    `json:"title"`
+	Body              string    `json:"body"`
+	AuthorAssociation string    `json:"author_association"`
+	User              ghUser    `json:"user"`
+	Base              ghRef     `json:"base"`
+	Head              ghRef     `json:"head"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
 }
 
 type pullRequestWebhookPayload struct {

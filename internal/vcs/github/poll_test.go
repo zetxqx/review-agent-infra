@@ -2,10 +2,13 @@ package github
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -203,5 +206,151 @@ func TestDoPollGetMissingHeadersYieldNegativeRemaining(t *testing.T) {
 	}
 	if meta.Remaining != -1 {
 		t.Fatalf("expected Remaining=-1 when header omitted, got %d", meta.Remaining)
+	}
+}
+
+func TestListOpenPullRequestsPaginationAndTruncation(t *testing.T) {
+	ctx := context.Background()
+	makePRs := func(startNum, count int) []ghPullRequest {
+		out := make([]ghPullRequest, count)
+		for i := range count {
+			out[i] = ghPullRequest{
+				Number: startNum + i,
+				State:  "open",
+				Title:  fmt.Sprintf("PR %d", startNum+i),
+				User:   ghUser{Login: "alice", Type: "User"},
+				Base:   ghRef{SHA: "base0"},
+				Head:   ghRef{SHA: fmt.Sprintf("head%d", startNum+i), Repo: &ghRepo{FullName: "llm-d/router", Fork: false}},
+			}
+		}
+		return out
+	}
+
+	t.Run("stops cleanly below page cap", func(t *testing.T) {
+		var pages []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			if q.Get("state") != "open" || q.Get("sort") != "updated" || q.Get("direction") != "desc" || q.Get("per_page") != "100" {
+				t.Fatalf("unexpected query params: %v", q)
+			}
+			pages = append(pages, q.Get("page"))
+			w.Header().Set("Date", "Wed, 09 Dec 2026 10:00:00 GMT")
+			w.Header().Set("X-RateLimit-Remaining", "4900")
+			if q.Get("page") == "1" {
+				_ = json.NewEncoder(w).Encode(makePRs(1, listPageSize))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(makePRs(101, 5))
+		}))
+		defer srv.Close()
+
+		plugin := NewPlugin(Config{StaticToken: "ghs_test", APIBaseURL: srv.URL})
+		got, err := plugin.ListOpenPullRequests(ctx, "llm-d/router")
+		if err != nil {
+			t.Fatalf("ListOpenPullRequests: %v", err)
+		}
+		if len(got.Items) != 105 || got.Meta.Truncated || len(pages) != 2 || got.Meta.Remaining != 4900 {
+			t.Fatalf("unexpected result: len=%d truncated=%v pages=%v meta=%+v", len(got.Items), got.Meta.Truncated, pages, got.Meta)
+		}
+	})
+
+	t.Run("truncates at 1000 PR page cap", func(t *testing.T) {
+		var pageCount int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			pageCount++
+			p, _ := strconv.Atoi(r.URL.Query().Get("page"))
+			_ = json.NewEncoder(w).Encode(makePRs((p-1)*listPageSize+1, listPageSize))
+		}))
+		defer srv.Close()
+
+		plugin := NewPlugin(Config{StaticToken: "ghs_test", APIBaseURL: srv.URL})
+		got, err := plugin.ListOpenPullRequests(ctx, "llm-d/router")
+		if err != nil {
+			t.Fatalf("ListOpenPullRequests truncated: %v", err)
+		}
+		if len(got.Items) != maxListPages*listPageSize || !got.Meta.Truncated || pageCount != maxListPages {
+			t.Fatalf("expected 1000 PRs and Truncated=true across %d pages, got len=%d truncated=%v pages=%d", maxListPages, len(got.Items), got.Meta.Truncated, pageCount)
+		}
+	})
+}
+
+func TestGetPullRequestAndWebhookNormalizationParity(t *testing.T) {
+	ctx := context.Background()
+	secret := []byte("parity-secret")
+
+	fixtures := []struct {
+		name      string
+		prJSON    string
+		wantFork  bool
+		wantMaint bool
+		wantBot   bool
+		wantDraft bool
+	}{
+		{
+			name:      "same-repo maintainer PR",
+			prJSON:    `{"number":10,"state":"open","draft":false,"title":"T1","body":"B1","author_association":"MEMBER","user":{"login":"alice","type":"User"},"base":{"sha":"b1","repo":{"full_name":"llm-d/router","fork":false}},"head":{"sha":"h1","repo":{"full_name":"LLM-D/ROUTER","fork":false}},"created_at":"2026-12-09T09:00:00Z","updated_at":"2026-12-09T09:30:00Z"}`,
+			wantFork:  false,
+			wantMaint: true,
+			wantBot:   false,
+			wantDraft: false,
+		},
+		{
+			name:      "fork contributor draft PR",
+			prJSON:    `{"number":11,"state":"open","draft":true,"title":"T2","body":"B2","author_association":"FIRST_TIME_CONTRIBUTOR","user":{"login":"ext","type":"User"},"base":{"sha":"b2"},"head":{"sha":"h2","repo":{"full_name":"ext/router","fork":true}},"created_at":"2026-12-09T09:00:00Z","updated_at":"2026-12-09T09:30:00Z"}`,
+			wantFork:  true,
+			wantMaint: false,
+			wantBot:   false,
+			wantDraft: true,
+		},
+		{
+			name:      "nil head repo fails closed as fork and detects bot",
+			prJSON:    `{"number":12,"state":"open","draft":false,"title":"T3","body":"B3","author_association":"NONE","user":{"login":"dependabot[bot]","type":"Bot"},"base":{"sha":"b3"},"head":{"sha":"h3","repo":null},"created_at":"2026-12-09T09:00:00Z","updated_at":"2026-12-09T09:30:00Z"}`,
+			wantFork:  true,
+			wantMaint: false,
+			wantBot:   true,
+			wantDraft: false,
+		},
+	}
+
+	for _, fx := range fixtures {
+		t.Run(fx.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasPrefix(r.URL.Path, "/repos/llm-d/router/pulls/") {
+					_, _ = io.WriteString(w, fx.prJSON)
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			defer srv.Close()
+
+			plugin := NewPlugin(Config{WebhookSecret: secret, StaticToken: "ghs_test", APIBaseURL: srv.URL})
+			whBody := []byte(fmt.Sprintf(`{"action":"opened","pull_request":%s,"repository":{"full_name":"llm-d/router"},"sender":{"login":"alice","type":"User"}}`, fx.prJSON))
+			whHdr := make(http.Header)
+			whHdr.Set("X-GitHub-Event", "pull_request")
+			whHdr.Set("X-GitHub-Delivery", "d-parity")
+			whHdr.Set("X-Hub-Signature-256", SignWebhookPayload(secret, whBody))
+			ev, err := plugin.VerifyAndParseWebhook(ctx, whHdr, whBody)
+			if err != nil {
+				t.Fatalf("VerifyAndParseWebhook: %v", err)
+			}
+			if ev.PrNumber == 0 {
+				t.Fatalf("expected non-zero PrNumber from webhook, got %+v", ev)
+			}
+
+			polled, err := plugin.GetPullRequest(ctx, "llm-d/router", int(ev.PrNumber))
+			if err != nil {
+				t.Fatalf("GetPullRequest: %v", err)
+			}
+			if polled.IsFork != ev.IsFork || polled.IsMaintainer != ev.IsMaintainer ||
+				polled.IsBotAuthor != ev.IsBotAuthor || polled.Draft != ev.IsDraft ||
+				polled.BaseSHA != ev.BaseSha || polled.HeadSHA != ev.HeadSha ||
+				polled.Author != ev.Author || polled.Title != ev.PrTitle || polled.Body != ev.PrBody {
+				t.Fatalf("polled %+v disagrees with webhook %+v", polled, ev)
+			}
+			if polled.IsFork != fx.wantFork || polled.IsMaintainer != fx.wantMaint ||
+				polled.IsBotAuthor != fx.wantBot || polled.Draft != fx.wantDraft {
+				t.Fatalf("unexpected fixture flags on %+v", polled)
+			}
+		})
 	}
 }
