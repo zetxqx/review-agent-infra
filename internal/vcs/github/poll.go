@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -221,6 +222,97 @@ func (p *Plugin) listPullRequestsPages(
 		}
 	}
 	return contract.PullRequestList{Items: items, Meta: combinedMeta}, nil
+}
+
+type ghIssueCommentListItem struct {
+	ID                int64     `json:"id"`
+	HTMLURL           string    `json:"html_url"`
+	Body              string    `json:"body"`
+	AuthorAssociation string    `json:"author_association"`
+	User              ghUser    `json:"user"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+func (p *Plugin) ListIssueCommentsSince(ctx context.Context, repo string, since time.Time, etag string) (contract.IssueCommentList, error) {
+	owner, name, err := splitOwnerRepo(repo)
+	if err != nil {
+		return contract.IssueCommentList{}, err
+	}
+	canonicalRepo := owner + "/" + name
+	var items []contract.PolledComment
+	combinedMeta := contract.PollMeta{Remaining: -1}
+
+	sinceParam := ""
+	if !since.IsZero() {
+		sinceParam = "&since=" + url.QueryEscape(since.UTC().Format(time.RFC3339))
+	}
+
+	for page := 1; page <= maxListPages; page++ {
+		pageETag := ""
+		if page == 1 {
+			pageETag = etag
+		}
+		urlPath := fmt.Sprintf(
+			"/repos/%s/%s/issues/comments?sort=updated&direction=asc&per_page=%d&page=%d%s",
+			owner, name, listPageSize, page, sinceParam,
+		)
+		raw, meta, err := p.doPollGet(ctx, canonicalRepo, urlPath, pageETag)
+		combinedMeta = mergePollMeta(combinedMeta, meta, page == 1)
+		if err != nil {
+			return contract.IssueCommentList{Meta: combinedMeta}, err
+		}
+		if meta.NotModified {
+			combinedMeta.NotModified = true
+			return contract.IssueCommentList{Meta: combinedMeta}, nil
+		}
+		var batch []ghIssueCommentListItem
+		if err := json.Unmarshal(raw, &batch); err != nil {
+			return contract.IssueCommentList{Meta: combinedMeta}, err
+		}
+		for _, item := range batch {
+			items = append(items, normalizePolledComment(item))
+		}
+		if len(batch) < listPageSize {
+			break
+		}
+		if page == maxListPages {
+			combinedMeta.Truncated = true
+		}
+	}
+	return contract.IssueCommentList{Items: items, Meta: combinedMeta}, nil
+}
+
+func normalizePolledComment(item ghIssueCommentListItem) contract.PolledComment {
+	matched, requestedHarness := parseReviewCommand(item.Body)
+	return contract.PolledComment{
+		ID:               item.ID,
+		PRNumber:         extractPRNumberFromCommentHTMLURL(item.HTMLURL),
+		Author:           item.User.Login,
+		IsBotAuthor:      isBotUser(item.User),
+		IsMaintainer:     isMaintainerAssociation(item.AuthorAssociation),
+		IsReviewCommand:  matched,
+		RequestedHarness: requestedHarness,
+		CreatedAt:        item.CreatedAt,
+		UpdatedAt:        item.UpdatedAt,
+	}
+}
+
+func extractPRNumberFromCommentHTMLURL(rawURL string) int {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return 0
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) < 2 || parts[len(parts)-2] != "pull" {
+		return 0
+	}
+	numStr := parts[len(parts)-1]
+	n, err := strconv.Atoi(numStr)
+	if err != nil || n <= 0 || strconv.Itoa(n) != numStr {
+		return 0
+	}
+	return n
 }
 
 func (p *Plugin) GetPullRequest(ctx context.Context, repo string, prNumber int) (*contract.PolledPR, error) {
