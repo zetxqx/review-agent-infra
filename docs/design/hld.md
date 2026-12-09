@@ -27,7 +27,7 @@ The platform consolidates into **three build artifacts** across three technology
 
 ## 2. System Architecture, Trust Boundaries, and Protobuf Contract Spine
 
-The platform divides into four trust zones. The single `bin/controller` Deployment hosts both the public webhook endpoint (`:8080`) and the internal sandbox API (`:8081`: one-time bundle download, report upload, and streaming OpenAI proxy). Each review shard launches a single-container gVisor Pod in `review-sandbox` whose sole allowed egress is TCP `:8081` to `review-controller`.
+The platform divides into four trust zones. The single `bin/controller` Deployment hosts the `:8080` trigger/healthz/metrics server (inbound webhooks in default `--trigger-mode=webhook`, or disabled webhook endpoint with outbound GitHub REST polling in `--trigger-mode=poll`) and the internal sandbox API (`:8081`: one-time bundle download, report upload, and streaming OpenAI proxy). Each review shard launches a single-container gVisor Pod in `review-sandbox` whose sole allowed egress is TCP `:8081` to `review-controller`.
 
 ```mermaid
 flowchart TB
@@ -55,7 +55,7 @@ flowchart TB
     end
 
     Dev -->|"Open PR / Push Commit"| GitHost
-    GitHost -->|"Signed Webhook Event (:8080)"| VCS
+    GitHost <-->|"Signed Webhook (:8080) or Outbound REST Poll"| VCS
     Dev -.->|"Local CLI Trigger"| VCS
     VCS -->|"reviewv1.ReviewEvent"| Orch
     Orch -->|"Create Secret + 1-Container Pod (No pods/exec)"| Kit
@@ -108,7 +108,7 @@ The Go `Orchestrator` (with `InMemoryStore`), host-side `internal/loader`, embed
 
 | Plugin Boundary | Host Layer | Contract Interface | Default Lightweight Implementation | Swappable Alternatives |
 | :--- | :--- | :--- | :--- | :--- |
-| **1. VCS Trigger & Publisher** | Go (`cmd/controller`) | `VCSPlugin` (+ optional `CheckLogFetcher`) | `github-app` + `local-cli` | `gitlab` / `gitea` |
+| **1. VCS Trigger & Publisher** | Go (`cmd/controller`) | `VCSPlugin` (+ optional `CheckLogFetcher`, `PullRequestPoller`) | `github-app` (webhook or `--trigger-mode=poll`) + `local-cli` | `gitlab` / `gitea` |
 | **2. Sandbox Runner** | Go (`cmd/controller`) | `SandboxRunner` (`Run(ctx, SandboxSpec) error`) | `k8s-gvisor-pod` (1-container Pod + Secret) | `k8s-kata` / local `docker` / `local` |
 | **3. Agent Harness Adapter** | Python (`review-harness-kit`) | `HarnessAdapter` (`prepare` / `collect` / `extract` + Normalizer) | `openhands` + `pr-agent` | `codex` / `mini-swe-agent` / `opencode` / `goose` / `aider` |
 | **4. Context & Tooling** | Go + Sandbox `PATH` | `ContextProvider` + `rg` / `git` / `ast-grep` / `ctags` | `diff.patch` + `base_sha` rules + offline binaries | `FetchCheckLogs` / pre-warmed `golangci-lint` |
@@ -118,7 +118,7 @@ The Go `Orchestrator` (with `InMemoryStore`), host-side `internal/loader`, embed
 
 ### 3.1 VCS Trigger & Publisher Plugin (Go)
 
-* **Canonical Input Contract**: Webhooks parse into `review.v1.ReviewEvent` (`event_id`, `event_kind`, `source`, `repo`, `pr_number`, `base_sha`, `head_sha`, `is_draft`, `is_bot_author`, `is_fork`, `author`, `triggered_by`, `is_maintainer`, `trigger_type`, `force_rerun_seq`, `requested_harness`).
+* **Canonical Input Contract**: Webhooks and `TriggerPoller` (via `PullRequestPoller`) parse into `review.v1.ReviewEvent` (`event_id`, `event_kind`, `source`, `repo`, `pr_number`, `base_sha`, `head_sha`, `is_draft`, `is_bot_author`, `is_fork`, `author`, `triggered_by`, `is_maintainer`, `trigger_type`, `force_rerun_seq`, `requested_harness`).
 * **Abuse Prevention & Gating**:
   * Triggers on `opened`, `synchronize`, `reopened`, `ready_for_review`, and maintainer `/review` comments; ignores `draft` PRs and bots; cancels active work on `closed`.
   * Enforces per-repo and per-author sliding-window rate limits. **Fork PRs from first-time external contributors never run automatically**—they wait for a maintainer `/review` command.
@@ -265,7 +265,7 @@ sequenceDiagram
     participant LLM as llm-d Gateway & EPP
 
     Dev->>GH: Open PR or Push Commit
-    GH->>Ctrl: [Port 8080] Signed Webhook Event -> ReviewEvent
+    GH->>Ctrl: Webhook (:8080) or Outbound Poll -> ReviewEvent
     Ctrl->>Ctrl: InMemoryStore Debounce & Lease Claim
     Ctrl->>GH: Download head_sha Tarball, Three-Dot Diff & base_sha Rules
     Ctrl->>Ctrl: Host internal/loader Builds Clean bundle.tar.gz & Registers Opaque task_token
@@ -298,7 +298,7 @@ sequenceDiagram
 | Layer | Choice | Why This Combination Wins | Considered and Rejected |
 | :--- | :--- | :--- | :--- |
 | **Shared Contracts** | **Protobuf (`proto3`)** | One schema generates Go types, Python types, and `llm_review_report.schema.json`; `protojson` guarantees identical JSON and `optional` presence across Go and Python | Hand-duplicated Go structs + Pydantic models (drift risk) |
-| **Control Plane & Proxy** | **Single Go binary (`bin/controller`, `net/http`, `k8s.io/client-go`)** | Single Deployment serving `:8080` webhooks and `:8081` sandbox bundle/report/OpenAI proxy, lock-free CAS budgets, opaque random session tokens, zero external database | Separate `cmd/adapter` Deployment, HS256 JWT signing, PostgreSQL StatefulSet |
+| **Control Plane & Proxy** | **Single Go binary (`bin/controller`, `net/http`, `k8s.io/client-go`)** | Single Deployment supporting `:8080` webhooks or outbound GitHub polling (`--trigger-mode=poll`) and `:8081` sandbox bundle/report/OpenAI proxy, lock-free CAS budgets, opaque random session tokens, zero external database | Separate `cmd/adapter` Deployment, HS256 JWT signing, PostgreSQL StatefulSet |
 | **Archive Sanitization** | **Host-side Go (`internal/loader`)** | Validates paths, symlink chains, hardlinks, and size caps and strips untrusted repo instructions into a clean `bundle.tar.gz` before any Pod starts | In-Pod `cmd/loader` binary + 2-container Pod + 4x `pods/exec` streams |
 | **Isolated Sandbox** | **Disposable 1-container gVisor Pod + `NetworkPolicy`** | Syscall isolation, `ReadOnlyRootFilesystem: true`, `127.0.0.1` fail-fast DNS, `0400` Pod-owned Secret, zero `pods/exec` RBAC | 2-container `wait` Pods; nested Docker/Landlock inside harness |
 | **Harness Layer** | **Python 3.12 (`uv`) + `review-kit` wrapping existing harnesses** | Off-the-shelf coding harnesses (`PR-Agent`, `OpenHands`, `mini-SWE-agent`, `Aider`) are Python or CLI-native; thin adapters avoid writing or maintaining a custom loop | Custom Go agent loop; bundling controller dependencies into sandbox images |
