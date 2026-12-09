@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -158,6 +159,99 @@ func parseRetryAfter(raw string, serverDate time.Time) time.Duration {
 		}
 	}
 	return 0
+}
+
+func (p *Plugin) ListOpenPullRequests(ctx context.Context, repo string) (contract.PullRequestList, error) {
+	owner, name, err := splitOwnerRepo(repo)
+	if err != nil {
+		return contract.PullRequestList{}, err
+	}
+	canonicalRepo := owner + "/" + name
+	var items []contract.PolledPR
+	combinedMeta := contract.PollMeta{Remaining: -1}
+
+	for page := 1; page <= maxListPages; page++ {
+		urlPath := fmt.Sprintf(
+			"/repos/%s/%s/pulls?state=open&sort=updated&direction=desc&per_page=%d&page=%d",
+			owner, name, listPageSize, page,
+		)
+		raw, meta, err := p.doPollGet(ctx, canonicalRepo, urlPath, "")
+		combinedMeta = mergePollMeta(combinedMeta, meta, page == 1)
+		if err != nil {
+			return contract.PullRequestList{Meta: combinedMeta}, err
+		}
+		var batch []ghPullRequest
+		if err := json.Unmarshal(raw, &batch); err != nil {
+			return contract.PullRequestList{Meta: combinedMeta}, err
+		}
+		for _, pr := range batch {
+			items = append(items, normalizePolledPR(canonicalRepo, pr))
+		}
+		if len(batch) < listPageSize {
+			break
+		}
+		if page == maxListPages {
+			combinedMeta.Truncated = true
+		}
+	}
+	return contract.PullRequestList{Items: items, Meta: combinedMeta}, nil
+}
+
+func (p *Plugin) GetPullRequest(ctx context.Context, repo string, prNumber int) (*contract.PolledPR, error) {
+	if prNumber <= 0 {
+		return nil, fmt.Errorf("invalid pull request number %d", prNumber)
+	}
+	owner, name, err := splitOwnerRepo(repo)
+	if err != nil {
+		return nil, err
+	}
+	canonicalRepo := owner + "/" + name
+	pr, err := p.fetchPullRequest(ctx, canonicalRepo, prNumber)
+	if err != nil {
+		return nil, err
+	}
+	normalized := normalizePolledPR(canonicalRepo, *pr)
+	return &normalized, nil
+}
+
+func normalizePolledPR(repo string, pr ghPullRequest) contract.PolledPR {
+	isFork := true
+	if pr.Head.Repo != nil {
+		isFork = pr.Head.Repo.Fork || !strings.EqualFold(pr.Head.Repo.FullName, repo)
+	}
+	return contract.PolledPR{
+		Repo:         repo,
+		Number:       pr.Number,
+		State:        strings.ToLower(strings.TrimSpace(pr.State)),
+		Draft:        pr.Draft,
+		Title:        pr.Title,
+		Body:         pr.Body,
+		BaseSHA:      pr.Base.SHA,
+		HeadSHA:      pr.Head.SHA,
+		Author:       pr.User.Login,
+		IsBotAuthor:  isBotUser(pr.User),
+		IsFork:       isFork,
+		IsMaintainer: isMaintainerAssociation(pr.AuthorAssociation),
+		CreatedAt:    pr.CreatedAt,
+		UpdatedAt:    pr.UpdatedAt,
+	}
+}
+
+func mergePollMeta(prev, cur contract.PollMeta, firstPage bool) contract.PollMeta {
+	out := prev
+	if cur.Remaining >= 0 {
+		out.Remaining = cur.Remaining
+	}
+	if !cur.ResetAt.IsZero() {
+		out.ResetAt = cur.ResetAt
+	}
+	if !cur.ServerDate.IsZero() {
+		out.ServerDate = cur.ServerDate
+	}
+	if firstPage && cur.ETag != "" {
+		out.ETag = cur.ETag
+	}
+	return out
 }
 
 func isSecondaryRateLimitBody(msg string) bool {

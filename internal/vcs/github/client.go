@@ -536,7 +536,7 @@ func (p *Plugin) fetchPullRequest(ctx context.Context, repo string, prNumber int
 		return nil, err
 	}
 	prPath := fmt.Sprintf("/repos/%s/%s/pulls/%d", owner, name, prNumber)
-	raw, err := p.doBytes(ctx, repo, http.MethodGet, prPath, "application/vnd.github+json", nil, 4<<20)
+	raw, _, err := p.doPollGet(ctx, repo, prPath, "")
 	if err != nil {
 		return nil, err
 	}
