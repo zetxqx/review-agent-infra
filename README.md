@@ -15,7 +15,7 @@ flowchart LR
 
 The repository builds three tools:
 
-- **`bin/controller`**: Receives GitHub webhooks, starts review sandboxes, proxies model traffic, and posts review comments.
+- **`bin/controller`**: Receives GitHub webhooks or polls GitHub PRs and `/review` comments (`--trigger-mode=poll`), starts review sandboxes, proxies model traffic, and posts review comments.
 - **`review-kit`**: Prepares the sandbox workspace, runs a coding agent, and normalizes its findings.
 - **`bin/reviewctl`**: Reviews local commits or compares coding agents side by side from the command line.
 
@@ -63,11 +63,21 @@ Run a review against a live `llm-d` gateway (pass `--upstream-kind vllm-direct` 
 
 ### Deploy to Kubernetes
 
-Build the container images and apply the manifests in `deploy/k8s/`:
+Build the container images and apply the manifests in `deploy/k8s/` (default `--trigger-mode=webhook`):
 
 ```bash
 make docker-build docker-build-control-plane
 make k8s-apply
+```
+
+For private clusters without public inbound ingress, deploy the outbound-only polling overlay in `deploy/k8s/polling/` (omits `ingress.yaml`, `GITHUB_WEBHOOK_SECRET`, and public `:8080` load-balancer rules, and passes `--trigger-mode=poll --trigger-poll-seconds=30 --trigger-poll-repos=...`):
+
+```bash
+kubectl apply -f deploy/k8s/namespaces.yaml
+kubectl apply -f deploy/k8s/rbac.yaml
+kubectl apply -f deploy/k8s/networkpolicy.yaml
+kubectl apply -f deploy/k8s/polling/networkpolicy-review-system.yaml
+kubectl apply -f deploy/k8s/polling/controller.yaml
 ```
 
 Pass `--max-runs-per-author-window` on `bin/controller` to configure the per-author sliding-window rate limit (unset or `0` means `10` runs per author per 10 minutes; a negative value such as `-1` disables the per-author limit).

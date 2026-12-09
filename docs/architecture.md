@@ -4,12 +4,12 @@
 
 ## 1. High-Level Pipeline and Component I/O
 
-Two runtime components move a pull request from a webhook trigger to published review comments: the stateless Go **Controller** (with embedded host bundle builder and `:8081` sandbox/inference proxy) and the disposable single-container **Sandbox** running **`review-kit`**.
+Two runtime components move a pull request from a trigger (inbound webhook or outbound GitHub REST polling) to published review comments: the stateless Go **Controller** (with embedded host bundle builder and `:8081` sandbox/inference proxy) and the disposable single-container **Sandbox** running **`review-kit`**.
 
 ```mermaid
 flowchart LR
     GH["GitHub PR or Local CLI"]
-    Ctrl["1. Controller (Go :8080 Webhooks + :8081 Bundle/Report/Inference Proxy)"]
+    Ctrl["1. Controller (Go :8080 Webhooks or Poll + :8081 Bundle/Report/Inference Proxy)"]
     Kit["2. Sandbox (1-Container gVisor Pod: review-kit + OSS Harness)"]
     LLM["llm-d or vLLM (Model Serving)"]
 
@@ -24,7 +24,7 @@ flowchart LR
 
 | Component | Entrypoint | Primary Responsibility | Inputs | Outputs |
 | :--- | :--- | :--- | :--- | :--- |
-| **1. Controller** | `cmd/controller` (or `cmd/reviewctl` locally) | Queues runs in memory, sanitizes & packs `bundle.tar.gz` via `internal/loader`, registers opaque random session tokens, serves `:8081` bundle/report/OpenAI proxy, denoises findings, deduplicates via GitHub PR review markers, and posts reviews | Signed GitHub webhooks (`ReviewEvent`), source tarball, `diff.patch`, `base_sha` rules, existing PR review markers, uploaded `report.json` | Clean `bundle.tar.gz`, in-memory `SessionLedger` usage, atomic GitHub PR `COMMENT` review with embedded fingerprint marker |
+| **1. Controller** | `cmd/controller` (or `cmd/reviewctl` locally) | Queues runs in memory, sanitizes & packs `bundle.tar.gz` via `internal/loader`, registers opaque random session tokens, serves `:8081` bundle/report/OpenAI proxy, denoises findings, deduplicates via GitHub PR review markers, and posts reviews | Signed GitHub webhooks or polled GitHub PR/comment updates (`ReviewEvent`), source tarball, `diff.patch`, `base_sha` rules, existing PR review markers, uploaded `report.json` | Clean `bundle.tar.gz`, in-memory `SessionLedger` usage, atomic GitHub PR `COMMENT` review with embedded fingerprint marker |
 | **2. Harness Kit** | `review-kit` (`python/src/review_harness_kit`) | Bootstraps workspace from `GET /v1/sandbox/bundle`, builds offline `base`/`pr` Git repo, locks `/workspace/src` and `/workspace/.review/in` read-only, runs unmodified OSS coding agent under process-group timeout, normalizes output, and uploads `report.json` | Bootstrap JSON (`controller_url`, `task_token`) via `0400` Secret file or stdin, plus clean `bundle.tar.gz` | Canonical `protojson` `report.json` (`ReviewReport`) uploaded via `POST /v1/sandbox/report` |
 
 ---
@@ -35,7 +35,7 @@ The repository builds two standalone Go binaries (`make build`) and one in-sandb
 
 | Artifact | Language | Execution Context | Role |
 | :--- | :--- | :--- | :--- |
-| `bin/controller` | Go (`CGO_ENABLED=0`) | Sole Kubernetes `Deployment` (`review-system`) | `:8080` public webhook/healthz/metrics server + `:8081` sandbox-only bundle/report/OpenAI proxy with lock-free CAS budgets, `InMemoryStore` queue, Pod orchestrator, orphan reaper, and stateless PR publisher |
+| `bin/controller` | Go (`CGO_ENABLED=0`) | Sole Kubernetes `Deployment` (`review-system`) | `:8080` webhook/healthz/metrics server (or outbound polling trigger with `--trigger-mode=poll`, disabling `/webhook/github`) + `:8081` sandbox-only bundle/report/OpenAI proxy with lock-free CAS budgets, `InMemoryStore` queue, Pod orchestrator, orphan reaper, and stateless PR publisher |
 | `review-kit` | Python 3.12 (`uv`) | Ephemeral 1-container gVisor Pod (`sandbox` container, `review-sandbox`) | Self-bootstrapping `CMD ["review-kit", "run"]` wrapper around `openhands`, `pr-agent`, `codex`, `mini-swe-agent`, `opencode`, `goose`, and `aider` |
 | `bin/reviewctl` | Go | Developer workstation or CI job | Standalone CLI for single-commit reviews (`review`) and side-by-side multi-harness evaluation (`compare`) reusing the same `internal/loader` and `internal/inference` proxy on a loopback port |
 
@@ -54,7 +54,7 @@ sequenceDiagram
     participant Kit as Sandbox Pod (review-kit + Agent CLI)
     participant LLM as llm-d / vLLM
 
-    GH->>Ctrl: [Port 8080] Signed Webhook JSON -> review.v1.ReviewEvent
+    GH->>Ctrl: Webhook (:8080) or Outbound REST Poll -> review.v1.ReviewEvent
     Ctrl->>Ctrl: InMemoryStore debounce + claim lease
     GH-->>Ctrl: snapshot.tar.gz + diff.patch + base_sha rules
     Ctrl->>Ctrl: internal/loader builds clean bundle.tar.gz + registers 32-byte random task_token
@@ -79,7 +79,7 @@ sequenceDiagram
 
 | Step | Protobuf Message | Serialization and Transport | Security or Validation Invariant |
 | :--- | :--- | :--- | :--- |
-| **1. Trigger** | `review.v1.ReviewEvent` | In-memory Go struct parsed from verified GitHub Webhook JSON or CLI flags | Deduplicated per delivery ID and gated for untrusted first-time forks |
+| **1. Trigger** | `review.v1.ReviewEvent` | In-memory Go struct parsed from verified GitHub Webhook JSON, GitHub REST polling, or CLI flags | Deduplicated per delivery ID (webhooks) or cursor/snapshot diff (polling) and gated for untrusted first-time forks |
 | **4-8. Task Input** | `review.v1.AgentTask` | `protojson` file at `/workspace/.review/in/task.json` (`int64` fields encoded as strings) | Never stores API keys, GitHub tokens, or task tokens on disk |
 | **4-10. Session Policy** | `review.v1.TaskClaims` | Held strictly in controller RAM, indexed by constant-time lookup of 32-byte random `task_token` | Token expires with run and is unregistered when the sandbox finishes; no HS256 JWT signing |
 | **14. Sandbox Output** | `review.v1.ReviewReport` | `protojson` uploaded via `POST /v1/sandbox/report` (plus `llm_review_report.schema.json` for 1-shot LLM fallback) | Enforced `2 MiB` HTTP body cap and validated by `contract.DecodeAndValidateReport` in Go |
@@ -94,7 +94,7 @@ Production deployments isolate untrusted PR code inside a disposable 1-container
 ```mermaid
 flowchart TB
     subgraph Z1 ["Zone 1: External Trigger (Untrusted PR Inputs)"]
-        Dev["GitHub Webhook or reviewctl CLI"]
+        Dev["GitHub Webhook, REST Poll, or reviewctl CLI"]
     end
 
     subgraph Z2 ["Zone 2: Trusted Stateless Go Control Plane (ns: review-system)"]
@@ -113,7 +113,7 @@ flowchart TB
         Srv["llm-d Gateway (Session Affinity + KV Prefix Cache + Batch Priority)"]
     end
 
-    Dev -->|"HTTPS :8080"| VCS --> Orch
+    Dev -->|"HTTPS :8080 or Outbound Poll"| VCS --> Orch
     Orch -->|"Create Secret + Pod (pods + secrets RBAC only)"| Kit
     Secret --> Kit
     Kit <-->|"Sole Allowed TCP Egress (:8081)"| Proxy
