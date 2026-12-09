@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -158,5 +160,109 @@ func TestParseControllerFlagsMaxRunsPerAuthorWindow(t *testing.T) {
 		if got.maxRunsPerAuthorWindow != tc.want {
 			t.Fatalf("maxRunsPerAuthorWindow for %s: got %d, want %d", tc.arg, got.maxRunsPerAuthorWindow, tc.want)
 		}
+	}
+}
+
+func TestParseTriggerPollFlagsAndEnv(t *testing.T) {
+	t.Setenv("TRIGGER_MODE", "")
+	t.Setenv("TRIGGER_POLL_SECONDS", "")
+	t.Setenv("TRIGGER_POLL_REPOS", "")
+	t.Setenv("GITHUB_TOKEN", "  ghs_padded  ")
+
+	def, err := parseControllerFlags(nil)
+	if err != nil {
+		t.Fatalf("parseControllerFlags default: %v", err)
+	}
+	if def.triggerMode != "webhook" || def.triggerPollSec != 30 || def.triggerPollRepos != "" || def.githubToken != "ghs_padded" {
+		t.Fatalf("unexpected trigger defaults: %+v", def)
+	}
+
+	t.Setenv("TRIGGER_MODE", "  poll  ")
+	t.Setenv("TRIGGER_POLL_SECONDS", "45")
+	t.Setenv("TRIGGER_POLL_REPOS", "llm-d/router,llm-d/infra")
+	envFlags, err := parseControllerFlags(nil)
+	if err != nil {
+		t.Fatalf("parseControllerFlags env: %v", err)
+	}
+	if envFlags.triggerMode != "poll" || envFlags.triggerPollSec != 45 || envFlags.triggerPollRepos != "llm-d/router,llm-d/infra" {
+		t.Fatalf("unexpected trigger env flags: %+v", envFlags)
+	}
+
+	t.Setenv("TRIGGER_POLL_SECONDS", "invalid")
+	if _, err := parseControllerFlags(nil); err == nil || !strings.Contains(err.Error(), "TRIGGER_POLL_SECONDS") {
+		t.Fatalf("expected TRIGGER_POLL_SECONDS parse error, got %v", err)
+	}
+}
+
+func TestValidateTriggerConfigAndBudgetChecks(t *testing.T) {
+	makeRepos := func(n int) string {
+		parts := make([]string, n)
+		for i := range n {
+			parts[i] = fmt.Sprintf("org/repo-%d", i+1)
+		}
+		return strings.Join(parts, ",")
+	}
+
+	if _, err := validateTriggerConfig(controllerFlags{triggerMode: "webhook"}); err == nil || !strings.Contains(err.Error(), "GITHUB_WEBHOOK_SECRET") {
+		t.Fatalf("expected webhook secret error, got %v", err)
+	}
+	if _, err := validateTriggerConfig(controllerFlags{triggerMode: "both"}); err == nil || !strings.Contains(err.Error(), "unknown --trigger-mode") {
+		t.Fatalf("expected unknown trigger mode error, got %v", err)
+	}
+	if _, err := validateTriggerConfig(controllerFlags{triggerMode: "poll", triggerPollSec: 9, triggerPollRepos: "org/a"}); err == nil || !strings.Contains(err.Error(), "10") {
+		t.Fatalf("expected minimum interval error, got %v", err)
+	}
+	if _, err := validateTriggerConfig(controllerFlags{triggerMode: "poll", triggerPollSec: 86401, triggerPollRepos: "org/a"}); err == nil || !strings.Contains(err.Error(), "86400") {
+		t.Fatalf("expected upper interval bound error, got %v", err)
+	}
+
+	for _, badRepos := range []string{"", "   ", "noslash", "org/a/b", "org/a,", "org/a,ORG/A"} {
+		_, err := validateTriggerConfig(controllerFlags{triggerMode: "poll", triggerPollSec: 30, triggerPollRepos: badRepos})
+		if err == nil {
+			t.Fatalf("expected invalid --trigger-poll-repos %q to fail", badRepos)
+		}
+	}
+
+	repos10, err := validateTriggerConfig(controllerFlags{triggerMode: "poll", triggerPollSec: 30, triggerPollRepos: makeRepos(10)})
+	if err != nil || len(repos10) != 10 {
+		t.Fatalf("expected 10 repos at 30s allowed, got len=%d err=%v", len(repos10), err)
+	}
+	repos20, err := validateTriggerConfig(controllerFlags{triggerMode: "poll", triggerPollSec: 60, triggerPollRepos: makeRepos(20)})
+	if err != nil || len(repos20) != 20 {
+		t.Fatalf("expected 20 repos at 60s allowed, got len=%d err=%v", len(repos20), err)
+	}
+
+	_, err = validateTriggerConfig(controllerFlags{triggerMode: "poll", triggerPollSec: 30, triggerPollRepos: makeRepos(11)})
+	if err == nil || !strings.Contains(err.Error(), "32") {
+		t.Fatalf("expected 11 repos at 30s rejected naming minimum interval 32s, got %v", err)
+	}
+}
+
+func TestRunControllerPollModeRequiresCredentials(t *testing.T) {
+	t.Setenv("GITHUB_WEBHOOK_SECRET", "")
+	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("GITHUB_API_URL", "")
+	t.Setenv("GITHUB_APP_ID", "")
+	t.Setenv("GITHUB_INSTALLATION_ID", "")
+	t.Setenv("GITHUB_PRIVATE_KEY_FILE", "")
+	t.Setenv("GITHUB_PRIVATE_KEY_PEM", "")
+
+	err := runController(context.Background(), []string{
+		"--trigger-mode=poll",
+		"--trigger-poll-repos=llm-d/router",
+		"--sandbox-runner=local",
+	})
+	if err == nil || !strings.Contains(err.Error(), "check GitHub credentials") {
+		t.Fatalf("expected missing credentials failure in poll mode without GITHUB_WEBHOOK_SECRET, got %v", err)
+	}
+
+	t.Setenv("TRIGGER_MODE", " poll ")
+	t.Setenv("GITHUB_TOKEN", "   ")
+	errPadded := runController(context.Background(), []string{
+		"--trigger-poll-repos=llm-d/router",
+		"--sandbox-runner=local",
+	})
+	if errPadded == nil || !strings.Contains(errPadded.Error(), "check GitHub credentials") {
+		t.Fatalf("expected padded TRIGGER_MODE and whitespace GITHUB_TOKEN to hit credential check, got %v", errPadded)
 	}
 }

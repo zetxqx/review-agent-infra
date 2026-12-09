@@ -63,6 +63,9 @@ type controllerFlags struct {
 	githubAPIURL           string
 	reapIntervalSec        int
 	feedbackPollSec        int
+	triggerMode            string
+	triggerPollSec         int
+	triggerPollRepos       string
 }
 
 func main() {
@@ -84,6 +87,10 @@ func parseControllerFlags(args []string) (controllerFlags, error) {
 		return f, err
 	}
 	installIDDefault, err := envInt64("GITHUB_INSTALLATION_ID")
+	if err != nil {
+		return f, err
+	}
+	triggerPollSecDefault, err := envInt("TRIGGER_POLL_SECONDS", 30)
 	if err != nil {
 		return f, err
 	}
@@ -117,9 +124,14 @@ func parseControllerFlags(args []string) (controllerFlags, error) {
 	fs.StringVar(&f.githubAPIURL, "github-api-url", os.Getenv("GITHUB_API_URL"), "")
 	fs.IntVar(&f.reapIntervalSec, "reap-interval-seconds", 300, "")
 	fs.IntVar(&f.feedbackPollSec, "feedback-poll-seconds", 0, "")
+	fs.StringVar(&f.triggerMode, "trigger-mode", envOrDefault("TRIGGER_MODE", "webhook"), "")
+	fs.IntVar(&f.triggerPollSec, "trigger-poll-seconds", triggerPollSecDefault, "")
+	fs.StringVar(&f.triggerPollRepos, "trigger-poll-repos", os.Getenv("TRIGGER_POLL_REPOS"), "")
 	if err := fs.Parse(args); err != nil {
 		return f, err
 	}
+	f.triggerMode = strings.TrimSpace(f.triggerMode)
+	f.githubToken = strings.TrimSpace(f.githubToken)
 	return f, nil
 }
 
@@ -146,8 +158,9 @@ func runController(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(flags.githubWebhookSec) == "" {
-		return errors.New("GitHub webhook secret is required (--github-webhook-secret or GITHUB_WEBHOOK_SECRET)")
+	pollRepos, err := validateTriggerConfig(flags)
+	if err != nil {
+		return err
 	}
 	upstream, err := buildUpstreamProvider(flags)
 	if err != nil {
@@ -181,12 +194,23 @@ func runController(ctx context.Context, args []string) error {
 		WebhookSecret:  []byte(flags.githubWebhookSec),
 		APIBaseURL:     flags.githubAPIURL,
 	})
-	if flags.sandboxRunner == "k8s" || flags.githubAppID > 0 {
+	var vcsPlugin contract.VCSPlugin = vcs
+	needCredentialCheck := flags.sandboxRunner == "k8s" || flags.githubAppID > 0 ||
+		(flags.triggerMode == "poll" && strings.TrimSpace(flags.githubToken) == "" && strings.TrimSpace(flags.githubAPIURL) == "")
+	if needCredentialCheck {
 		checkCtx, cancelCheck := context.WithTimeout(ctx, 30*time.Second)
 		checkErr := vcs.CheckCredentials(checkCtx)
 		cancelCheck()
 		if checkErr != nil {
 			return fmt.Errorf("check GitHub credentials: %w", checkErr)
+		}
+	}
+	var prPoller contract.PullRequestPoller
+	if flags.triggerMode == "poll" {
+		var ok bool
+		prPoller, ok = vcsPlugin.(contract.PullRequestPoller)
+		if !ok {
+			return errors.New("configured VCS plugin does not support pull request polling")
 		}
 	}
 
@@ -222,11 +246,11 @@ func runController(ctx context.Context, args []string) error {
 		ModelAlias:             flags.modelAlias,
 		MaxRunsPerAuthorWindow: flags.maxRunsPerAuthorWindow,
 		Harness:                harnessCfg,
-	}, st, vcs, sbxRunner, proxy, tel)
+	}, st, vcsPlugin, sbxRunner, proxy, tel)
 
-	poller := orchestrator.NewFeedbackPoller(st, vcs, 30*24*time.Hour)
+	poller := orchestrator.NewFeedbackPoller(st, vcsPlugin, 30*24*time.Hour)
 
-	publicSrv := newPublicServer(flags.listenAddr, NewControllerMux(vcs, orch, tel))
+	publicSrv := newPublicServer(flags.listenAddr, NewControllerMuxForMode(vcsPlugin, orch, tel, flags.triggerMode))
 	sandboxSrv := newSandboxServer(flags.sandboxListenAddr, proxy.SandboxMux())
 
 	var bgWG sync.WaitGroup
@@ -249,6 +273,15 @@ func runController(ctx context.Context, args []string) error {
 		go func() {
 			defer bgWG.Done()
 			poller.Run(ctx, time.Duration(flags.feedbackPollSec)*time.Second)
+		}()
+	}
+
+	if flags.triggerMode == "poll" {
+		triggerPoller := orchestrator.NewTriggerPoller(orch, prPoller, pollRepos, tel)
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			triggerPoller.Run(ctx, time.Duration(flags.triggerPollSec)*time.Second)
 		}()
 	}
 
@@ -282,7 +315,82 @@ func runController(ctx context.Context, args []string) error {
 	return nil
 }
 
+const (
+	maxPollRequestsPerHour = 2500
+	maxTriggerPollSeconds  = 86400
+)
+
+func validateTriggerConfig(flags controllerFlags) ([]string, error) {
+	switch strings.TrimSpace(flags.triggerMode) {
+	case "webhook":
+		if strings.TrimSpace(flags.githubWebhookSec) == "" {
+			return nil, errors.New("GitHub webhook secret is required (--github-webhook-secret or GITHUB_WEBHOOK_SECRET)")
+		}
+		return nil, nil
+	case "poll":
+		if flags.triggerPollSec < 10 || flags.triggerPollSec > maxTriggerPollSeconds {
+			return nil, fmt.Errorf("--trigger-poll-seconds must be in [10, %d], got %d", maxTriggerPollSeconds, flags.triggerPollSec)
+		}
+		repos, err := parseTriggerPollRepos(flags.triggerPollRepos)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkPollQuotaBudget(len(repos), flags.triggerPollSec); err != nil {
+			return nil, err
+		}
+		return repos, nil
+	default:
+		return nil, fmt.Errorf("unknown --trigger-mode %q (expected webhook or poll)", flags.triggerMode)
+	}
+}
+
+func parseTriggerPollRepos(raw string) ([]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, errors.New("--trigger-poll-repos is required when --trigger-mode=poll")
+	}
+	parts := strings.Split(trimmed, ",")
+	// key: lowercase canonical "owner/repo" slug; value: true when already seen
+	seen := make(map[string]bool, len(parts))
+	repos := make([]string, 0, len(parts))
+	for _, part := range parts {
+		owner, name, err := ghvcs.SplitOwnerRepo(part)
+		if err != nil {
+			return nil, fmt.Errorf("invalid --trigger-poll-repos entry: %w", err)
+		}
+		canonical := owner + "/" + name
+		key := strings.ToLower(canonical)
+		if seen[key] {
+			return nil, fmt.Errorf("duplicate repository %q in --trigger-poll-repos", canonical)
+		}
+		seen[key] = true
+		repos = append(repos, canonical)
+	}
+	return repos, nil
+}
+
+func checkPollQuotaBudget(repoCount, intervalSec int) error {
+	if repoCount <= 0 || intervalSec <= 0 {
+		return nil
+	}
+	r64 := int64(repoCount)
+	i64 := int64(intervalSec)
+	cap64 := int64(maxPollRequestsPerHour)
+	if r64*2*3600 > cap64*i64 {
+		minSec := max(int64(10), (r64*2*3600+cap64-1)/cap64)
+		return fmt.Errorf(
+			"polling %d repositories every %ds exceeds %d req/hr budget; minimum --trigger-poll-seconds is %d",
+			repoCount, intervalSec, maxPollRequestsPerHour, minSec,
+		)
+	}
+	return nil
+}
+
 func NewControllerMux(vcs contract.VCSPlugin, orch *orchestrator.Orchestrator, tel *telemetry.Registry) *http.ServeMux {
+	return NewControllerMuxForMode(vcs, orch, tel, "webhook")
+}
+
+func NewControllerMuxForMode(vcs contract.VCSPlugin, orch *orchestrator.Orchestrator, tel *telemetry.Registry, triggerMode string) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -292,9 +400,11 @@ func NewControllerMux(vcs contract.VCSPlugin, orch *orchestrator.Orchestrator, t
 	if tel != nil {
 		mux.Handle("GET /metrics", tel.Handler())
 	}
-	mux.HandleFunc("POST /webhook/github", func(w http.ResponseWriter, r *http.Request) {
-		handleGitHubWebhook(w, r, vcs, orch)
-	})
+	if strings.TrimSpace(triggerMode) != "poll" {
+		mux.HandleFunc("POST /webhook/github", func(w http.ResponseWriter, r *http.Request) {
+			handleGitHubWebhook(w, r, vcs, orch)
+		})
+	}
 	return mux
 }
 
@@ -399,6 +509,18 @@ func defaultWorkerID() string {
 		return "controller-0"
 	}
 	return fmt.Sprintf("%s-%d", host, os.Getpid())
+}
+
+func envInt(name string, fallback int) (int, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return fallback, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("parse %s: %w", name, err)
+	}
+	return v, nil
 }
 
 func envInt64(name string) (int64, error) {

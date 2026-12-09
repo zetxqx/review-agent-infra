@@ -790,6 +790,10 @@ func stripBinaryDiffSections(raw []byte) []byte {
 	return []byte(strings.Join(out, "\n"))
 }
 
+func SplitOwnerRepo(repo string) (string, string, error) {
+	return splitOwnerRepo(repo)
+}
+
 func splitOwnerRepo(repo string) (string, string, error) {
 	trimmed := strings.Trim(strings.TrimSpace(repo), "/")
 	owner, name, ok := strings.Cut(trimmed, "/")
