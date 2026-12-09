@@ -12,7 +12,7 @@ SMOKE_REPO ?= .
 SMOKE_SCRIPT ?= testdata/smoke/findings.json
 HARNESS ?= mock-llm
 
-.PHONY: all build proto schema test test-go test-py docker-build docker-build-control-plane k8s-apply smoke smoke-pr clean
+.PHONY: all build proto schema test test-go test-py docker-build docker-build-control-plane k8s-apply monitoring-apply smoke smoke-pr clean
 
 all: build
 
@@ -50,6 +50,9 @@ k8s-apply:
 	kubectl apply -f deploy/k8s/networkpolicy-review-system.yaml
 	kubectl apply -f deploy/k8s/controller.yaml
 	kubectl apply -f deploy/k8s/ingress.yaml
+
+monitoring-apply:
+	kubectl apply -k deploy/monitoring
 
 smoke: build
 	./$(BIN_DIR)/reviewctl compare --repo $(SMOKE_REPO) --commit HEAD --harnesses single-shot,mock-llm --mock-upstream

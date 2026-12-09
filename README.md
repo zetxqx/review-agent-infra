@@ -76,4 +76,5 @@ Pass `--max-runs-per-author-window` on `bin/controller` to configure the per-aut
 
 - [Architecture Overview](docs/architecture.md): Pipeline, wire formats, and trust boundaries.
 - [High-Level Design](docs/design/hld.md): Plugin boundaries, sandboxing, normalization, and `llm-d` setup.
+- [Monitoring](docs/operations/monitoring.md): Real-time traffic dashboards with the `llm-d` Prometheus and Grafana stack.
 - [Contributor Rules](AGENTS.md): Engineering conventions, codegen commands, and test checks.

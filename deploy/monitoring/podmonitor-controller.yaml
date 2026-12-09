@@ -1,0 +1,15 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: review-controller
+  namespace: review-system
+  labels:
+    app: review-controller
+spec:
+  selector:
+    matchLabels:
+      app: review-controller
+  podMetricsEndpoints:
+    - port: http
+      path: /metrics
+      interval: 10s
